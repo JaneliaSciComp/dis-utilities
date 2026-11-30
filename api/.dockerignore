@@ -1,0 +1,43 @@
+# Virtual environments
+venv*/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.pyo
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+
+# Claude AI files
+.claude/
+
+# macOS metadata
+.DS_Store
+
+# Output files
+*.[ct]sv
+
+# Dev/analysis scripts not needed at runtime
+analyze_figshare_titles.py
+generate_endpoint_map.py
+
+# Credentials - never in the image. build/ is the `oc get -o yaml` export of
+# the project's objects, Secrets included; database.json is the MongoDB
+# credentials file. The Dockerfile copies all of api/, so anything untracked
+# here that is not listed ships with the image.
+build/
+database.json
+
+# Generated/export artifacts
+dis-utilities-export/
+endpoint_map.pdf
+figshare_titles.json
+
+# Test
+test/
+
+# Docs
+README.md
+mapping.md
+config_template.cfg
