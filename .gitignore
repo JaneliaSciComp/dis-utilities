@@ -30,6 +30,10 @@ api/config.cfg
 # private keys in one directory. Untracked is not enough - a `git add -A` would
 # publish the lot to GitHub.
 api/dis-utilities-export/
+# Same contents in a different shape: the per-kind `oc get` export, and the
+# MongoDB credentials file. Neither belongs in the repository or the image.
+api/build/
+api/database.json
 
 # Output files
 *.[ct]sv
