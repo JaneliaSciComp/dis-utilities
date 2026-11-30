@@ -4,7 +4,7 @@
 
 import collections
 import copy
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import secrets
 from html import escape
@@ -35,6 +35,7 @@ from flask import (Flask, g, make_response, render_template, request, jsonify, r
                    send_file, session, url_for)
 from functools import wraps
 from flask_cors import CORS
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 from apispec import APISpec
 from apispec.yaml_utils import load_yaml_from_docstring
@@ -71,7 +72,7 @@ from dis_state import CVTERM, PROJECT
 # on the image. feat -> minor, everything else -> patch, in the same commit as
 # the change. Forgetting is survivable: ocbuild warns that the tag already
 # exists in the ImageStream rather than silently overwriting it.
-__version__ = "120.146.0"
+__version__ = "120.147.0"
 # Database
 DB = {}
 INSENSITIVE = Collation(locale='en', strength=CollationStrength.PRIMARY)
@@ -172,6 +173,41 @@ CORS_ORIGINS = [origin.strip() for origin in
                                'http://localhost:5000').split(',')
                 if origin.strip()]
 CORS(app, origins=CORS_ORIGINS, supports_credentials=True)
+
+
+def _proxy_hops(raw):
+    ''' Read DIS_PROXY_HOPS: how many proxies in front of this server append
+        to X-Forwarded-For. Unset is one (the OpenShift router); 0 is a
+        server reached directly, as in local development; a value that is
+        not a number is treated as unset rather than as nothing, because
+        guessing low here would make every caller look like the router.
+        Keyword arguments:
+          raw: the environment variable's value, or None
+        Returns:
+          Number of trusted proxy hops
+    '''
+    try:
+        return max(0, int((raw if raw is not None else '1').strip() or '1'))
+    except ValueError:
+        return 1
+
+
+# The router terminates TLS and proxies to the pods, so without this
+# request.remote_addr is the router's address on every request and
+# request.is_secure is always False. The sign-in log and the sign-in rate
+# limit key on the client address, and both would otherwise see one caller
+# for the whole site. ProxyFix trusts exactly PROXY_HOPS entries from the
+# RIGHT of X-Forwarded-For and X-Forwarded-Proto - the ones the proxies in
+# front of us appended, which a client cannot forge - and ignores the rest.
+# Host and prefix are left alone: the router passes Host through unchanged
+# and every URL here is built from it already.
+PROXY_HOPS = _proxy_hops(os.environ.get('DIS_PROXY_HOPS'))
+if PROXY_HOPS:
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=PROXY_HOPS, x_proto=PROXY_HOPS)
+# The largest request body accepted; anything bigger is refused with a 413
+# before any view runs, so a client cannot occupy a worker by streaming. The
+# only uploads are spreadsheets, which are far smaller than this.
+app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
 app.config["STARTDT"] = datetime.now()
 app.config["LAST_TRANSACTION"] = time()
 
@@ -329,6 +365,29 @@ def before_request():
         result = initialize_result()
         return generate_response(result)
     return None
+
+
+@app.after_request
+def security_headers(response):
+    ''' Response headers every page and endpoint carries
+
+        setdefault throughout, so a view that chose its own value keeps it.
+        Keyword arguments:
+          response: the response a view produced
+        Returns:
+          The same response
+    '''
+    headers = response.headers
+    headers.setdefault('X-Content-Type-Options', 'nosniff')
+    # Nothing here is meant to be framed, by this site or any other.
+    headers.setdefault('X-Frame-Options', 'DENY')
+    headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    headers.setdefault('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
+    if request.is_secure:
+        # Only over TLS: a browser ignores it on plain HTTP in any case, and a
+        # local server must not tell the browser to upgrade 127.0.0.1.
+        headers.setdefault('Strict-Transport-Security', 'max-age=31536000')
+    return response
 
 
 @app.before_request
@@ -514,6 +573,25 @@ app.config['SESSION_COOKIE_SECURE'] = not ALLOW_HTTP_SESSION
 # is a signed cookie with no server-side store, so a per-pod value would log
 # people out as the Service moved them between pods.
 app.secret_key = os.environ.get('DIS_SESSION_SECRET') or ''
+# One reference hash for an unknown iD, made once at start-up. login() used to
+# call generate_password_hash for every unknown iD, which is a second scrypt
+# round: an unknown iD took twice as long to reject as a wrong password - the
+# opposite of the timing parity the call was there to buy - and every bogus
+# POST cost the server two hashes instead of one. Werkzeug's default
+# parameters, which are what manage_restricted_users.py stores, so the one
+# check costs the same whichever way it goes. Random input, so the constant
+# is not a known plaintext for a hash that sits in every process.
+NO_SUCH_USER_HASH = generate_password_hash(secrets.token_urlsafe(32))
+# Failed sign-ins are remembered per client address and per iD for a window,
+# and a POST over either limit is refused before any password is checked.
+# Counted in MongoDB rather than in the process: the deployment is two
+# replicas of three workers, so a counter in memory sees a sixth of the
+# attempts. Successes are not counted, so a campus behind one NAT address
+# shares only the failures.
+LOGIN_ATTEMPT_COLLECTION = 'login_attempts'
+LOGIN_ATTEMPT_WINDOW = 15 * 60
+LOGIN_ATTEMPTS_PER_ADDRESS = 30
+LOGIN_ATTEMPTS_PER_ID = 10
 
 
 def _signin_required(raw):
@@ -1026,6 +1104,139 @@ def _auth_record(orcid):
         return DB['dis'][AUTH_COLLECTION].find_one({"orcid": orcid})
     except Exception:
         return None
+
+
+def _safe_next(raw):
+    ''' Where to go after signing in: only ever a path on this site
+
+        An open redirect here would hand an attacker a janelia.org link that
+        lands on their page, so anything that is not plainly a local path
+        becomes "/". A backslash is refused outright: browsers read
+        "/\\evil.com" as "//evil.com", which is evil.com, and urlsplit does
+        not. So are control characters, which have no place in a URL.
+        Keyword arguments:
+          raw: the next= value, or None
+        Returns:
+          A path and query on this site
+    '''
+    if not raw or len(raw) > 2000:
+        return '/'
+    if '\\' in raw or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return '/'
+    if not raw.startswith('/') or raw.startswith('//'):
+        return '/'
+    parts = urlsplit(raw)
+    if parts.scheme or parts.netloc:
+        return '/'
+    return raw
+
+
+def _utcnow():
+    ''' Now, as the naive UTC datetime MongoDB stores and compares
+
+        A TTL index expires documents against the server's UTC clock. A naive
+        local time (datetime.now() on a machine east or west of Greenwich)
+        would be read as UTC and expire hours early or late, so the sign-in
+        record keeps UTC throughout.
+        Returns:
+          datetime without tzinfo, in UTC
+    '''
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+LOGIN_ATTEMPT_INDEXED = set()
+
+
+def _login_attempts():
+    ''' The failed sign-in collection, with its indexes in place
+
+        The TTL index makes MongoDB delete each record once it is older than
+        the window, so nothing sweeps the collection and it never grows. The
+        expiry thread runs once a minute, not continuously, so the counting
+        query still filters by time rather than trusting the sweep.
+        Returns:
+          pymongo collection
+    '''
+    coll = DB['dis'][LOGIN_ATTEMPT_COLLECTION]
+    if LOGIN_ATTEMPT_COLLECTION not in LOGIN_ATTEMPT_INDEXED:
+        coll.create_index('at', expireAfterSeconds=LOGIN_ATTEMPT_WINDOW)
+        coll.create_index([('key', 1), ('at', 1)])
+        LOGIN_ATTEMPT_INDEXED.add(LOGIN_ATTEMPT_COLLECTION)
+    return coll
+
+
+def _attempt_keys(orcid):
+    ''' What a failed sign-in is counted under
+        Keyword arguments:
+          orcid: the iD as typed, stripped
+        Returns:
+          List of keys: the client address, and the iD when it is one
+    '''
+    keys = [f"addr:{request.remote_addr}"]
+    if ORCID_RE.match(orcid or ''):
+        keys.append(f"id:{orcid}")
+    return keys
+
+
+def _too_many_attempts(orcid):
+    ''' Whether a sign-in should be refused before any password is checked
+
+        Fails open. If the collection cannot be read the credential check that
+        follows fails too (it reads the same database), so refusing here
+        gains nothing, and an outage in the limiter must not become a lockout
+        for everybody.
+        Keyword arguments:
+          orcid: the iD as typed, stripped
+        Returns:
+          Seconds until the oldest counted failure leaves the window, or 0
+    '''
+    try:
+        coll = _login_attempts()
+        now = _utcnow()
+        since = now - timedelta(seconds=LOGIN_ATTEMPT_WINDOW)
+        limits = (LOGIN_ATTEMPTS_PER_ADDRESS, LOGIN_ATTEMPTS_PER_ID)
+        for key, limit in zip(_attempt_keys(orcid), limits):
+            query = {"key": key, "at": {"$gte": since}}
+            if coll.count_documents(query) < limit:
+                continue
+            oldest = coll.find_one(query, sort=[("at", 1)]) or {"at": now}
+            remaining = LOGIN_ATTEMPT_WINDOW - (now - oldest['at']).total_seconds()
+            return max(1, int(remaining) + 1)
+    except Exception as err:
+        print(f"Sign-in rate limit unavailable: {err}")
+    return 0
+
+
+def _note_failed_attempt(orcid):
+    ''' Count one failed sign-in against the client address and the iD
+        Keyword arguments:
+          orcid: the iD as typed, stripped
+        Returns:
+          None
+    '''
+    try:
+        now = _utcnow()
+        _login_attempts().insert_many([{"key": key, "at": now}
+                                       for key in _attempt_keys(orcid)])
+    except Exception as err:
+        print(f"Could not record a failed sign-in: {err}")
+
+
+def _forget_attempts(orcid):
+    ''' A successful sign-in clears the iD's failures, not the address's
+
+        The person has proven who they are, so their own typos stop counting.
+        The address keeps its count: on a shared address the other failures
+        may not have been theirs.
+        Keyword arguments:
+          orcid: the iD that signed in
+        Returns:
+          None
+    '''
+    try:
+        _login_attempts().delete_many({"key": f"id:{orcid}"})
+    except Exception as err:
+        print(f"Could not clear failed sign-ins for {orcid}: {err}")
 
 
 def _credential_count():
@@ -1611,46 +1822,62 @@ def login():
         return make_response(render_template('error.html', urlroot=request.url_root,
                                              title=render_warning("Restricted page"),
                                              message=problem), 503)
-    # Only ever a path on this site: an open redirect here would hand an
-    # attacker a janelia.org link that lands on their page.
-    nxt = request.values.get('next') or '/'
-    if not nxt.startswith('/') or nxt.startswith('//'):
-        nxt = '/'
+    nxt = _safe_next(request.values.get('next'))
     note = ""
+    status = 200
+    retry_after = 0
     if request.method == 'POST':
         orcid = request.form.get('orcid', '').strip()
-        # A malformed iD is rejected the same way as a wrong password, and takes
-        # the same path, so the form cannot be used to discover which iDs exist.
-        record = _auth_record(orcid) if ORCID_RE.match(orcid) else None
-        digest = record.get('password') if record else None
-        # check_password_hash against a known-bad hash when the iD is unknown, so
-        # a wrong iD and a wrong password cost the same time to reject.
-        reference = digest or generate_password_hash('_no_such_user_')
-        matched = check_password_hash(reference, request.form.get('password', ''))
-        person = DB['dis'].orcid.find_one({"orcid": orcid}) if (digest and matched) else None
-        if digest and matched and may_sign_in(person):
-            session.clear()
-            session[RESTRICTED_SESSION_KEY] = orcid
-            session.permanent = False
-            try:
-                DB['dis'][AUTH_COLLECTION].update_one({"orcid": orcid},
-                                                      {"$set": {"last_login": datetime.now()}})
-            except Exception:
-                pass    # a sign-in must not fail because a timestamp could not be written
-            _refresh_photo(person)
-            print(f"Sign-in: {orcid} ({display_person_name(person)}) from {request.remote_addr}")
-            return redirect(nxt)
-        if digest and matched:
-            # Correct credentials, but the roster no longer permits them. Say so
-            # rather than claiming the password is wrong - it is not, and they
-            # would otherwise keep retyping it.
-            print(f"Sign-in REFUSED by the access rule: {orcid} from {request.remote_addr}")
-            note = render_warning("Those credentials are correct, but this ORCID iD no "
-                                  "longer has access. Please contact DIS.", 'warning')
+        # Over the limit: refused before the hash is computed, so a flood of
+        # attempts costs a count, not a scrypt round each.
+        retry_after = _too_many_attempts(orcid)
+        if retry_after:
+            status = 429
+            minutes = -(-retry_after // 60)
+            print(f"Sign-in THROTTLED for {orcid!r} from {request.remote_addr}")
+            note = render_warning("Too many sign-in attempts. Try again in "
+                                  f"{minutes} minute{'s' if minutes != 1 else ''}.", 'warning')
         else:
-            print(f"Sign-in FAILED for {orcid!r} from {request.remote_addr}")
-            note = render_warning("That ORCID iD and password were not recognized.",
-                                  'warning')
+            # A malformed iD is rejected the same way as a wrong password, and
+            # takes the same path, so the form cannot be used to discover which
+            # iDs exist.
+            record = _auth_record(orcid) if ORCID_RE.match(orcid) else None
+            digest = record.get('password') if record else None
+            # One hash check whether or not the iD exists, against the same
+            # kind of hash, so a wrong iD and a wrong password cost the same.
+            reference = digest or NO_SUCH_USER_HASH
+            matched = check_password_hash(reference, request.form.get('password', ''))
+            person = DB['dis'].orcid.find_one({"orcid": orcid}) \
+                     if (digest and matched) else None
+            if digest and matched and may_sign_in(person):
+                session.clear()
+                session[RESTRICTED_SESSION_KEY] = orcid
+                session.permanent = False
+                try:
+                    DB['dis'][AUTH_COLLECTION].update_one(
+                        {"orcid": orcid}, {"$set": {"last_login": datetime.now()}})
+                except Exception:
+                    pass    # a sign-in must not fail because a timestamp could not be written
+                _forget_attempts(orcid)
+                _refresh_photo(person)
+                print(f"Sign-in: {orcid} ({display_person_name(person)}) "
+                      f"from {request.remote_addr}")
+                return redirect(nxt)
+            # Every other outcome counts, including correct credentials the
+            # access rule refuses: the message below says the password was
+            # right, which is worth exactly as much to a guesser as a sign-in.
+            _note_failed_attempt(orcid)
+            if digest and matched:
+                # Correct credentials, but the roster no longer permits them.
+                # Say so rather than claiming the password is wrong - it is
+                # not, and they would otherwise keep retyping it.
+                print(f"Sign-in REFUSED by the access rule: {orcid} from {request.remote_addr}")
+                note = render_warning("Those credentials are correct, but this ORCID iD "
+                                      "no longer has access. Please contact DIS.", 'warning')
+            else:
+                print(f"Sign-in FAILED for {orcid!r} from {request.remote_addr}")
+                note = render_warning("That ORCID iD and password were not recognized.",
+                                      'warning')
     elif not ALLOW_HTTP_SESSION and not request.is_secure \
          and request.headers.get('X-Forwarded-Proto', 'http') != 'https':
         # Without this the developer sees a successful POST, no cookie, and an
@@ -1703,9 +1930,12 @@ a password issued. The library staff are also happy to help you set one up.</p>
 temporary. DIS will soon sign in through orcid.org directly, and you will use
 your ORCID credentials rather than one assigned here.</p>"""
     endpoint_access()
-    return make_response(render_template('general.html', urlroot=request.url_root,
-                                         title="Sign in", html=html,
-                                         navbar=generate_navbar('')))
+    response = make_response(render_template('general.html', urlroot=request.url_root,
+                                             title="Sign in", html=html,
+                                             navbar=generate_navbar('')), status)
+    if retry_after:
+        response.headers['Retry-After'] = str(retry_after)
+    return response
 
 
 def _issue_api_token(person):
@@ -1939,9 +2169,11 @@ def profile():
     # and both are reachable by URL, but they are still experimental and this
     # page is the one every signed-in reader lands on, so linking them would
     # publicize them before they are ready. Restore the buttons when they are.
-    html += ("<p style='margin-top:24px;'>"
-             f"<a class='btn btn-outline-secondary' href='{escape(url_for('logout'))}'>"
-             "Sign out</a></p>")
+    # A form, not a link: signing out is a POST (see logout()).
+    html += (f"<form method='post' action='{escape(url_for('logout'))}' "
+             "style='margin-top:24px;'>"
+             "<button type='submit' class='btn btn-outline-secondary'>Sign out</button>"
+             "</form>")
     endpoint_access()
     return make_response(render_template('general.html', urlroot=request.url_root,
                                          title="Your profile", html=html,
@@ -1995,7 +2227,7 @@ def mymetrics():
                                          navbar=generate_navbar('')))
 
 
-@app.route('/logout')
+@app.route('/logout', methods=['GET', 'POST'])
 def logout():
     '''
     Sign out of the restricted pages
@@ -2004,8 +2236,14 @@ def logout():
       - Navigation
     responses:
       '302':
-        description: Signed out, redirected home
+        description: Signed out and sent home (POST); sent to the profile page (GET)
     '''
+    # Only a POST signs out. The session cookie is SameSite=Lax, which a
+    # browser sends with a top-level GET from another site but never with a
+    # cross-site POST - so a link or an image on a hostile page cannot sign
+    # people out. A GET here goes to where the button is.
+    if request.method != 'POST':
+        return redirect(url_for('profile'))
     session.pop(RESTRICTED_SESSION_KEY, None)
     return redirect('/')
 

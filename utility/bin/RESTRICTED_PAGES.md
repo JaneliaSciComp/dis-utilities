@@ -115,6 +115,25 @@ If it is unset, the four pages return **503** and say so. Missing configuration
 denies access rather than granting it: a page that had quietly stopped being
 restricted would look exactly like one that was working.
 
+## Sign-in throttling
+
+Failed sign-ins are counted in the `login_attempts` collection, per client
+address and per ORCID iD, for a 15-minute window (a TTL index expires the
+records; nothing sweeps them). A POST over either limit - 30 failures from one
+address, 10 against one iD - gets a **429** with `Retry-After` and no password
+is checked. Successes are not counted, and a successful sign-in clears that
+iD's failures. If the collection is unreachable the limiter stands aside (the
+password check reads the same database and fails anyway).
+
+The client address comes through `ProxyFix`. `DIS_PROXY_HOPS` is how many
+proxies in front of the server append to `X-Forwarded-For`: unset means 1 (the
+OpenShift router), a load balancer that also appends makes 2, and 0 turns it
+off for a server reached directly. Set too low, every caller looks like the
+router and the per-address limit becomes site-wide.
+
+Signing out is a POST (the button on `/profile`); a GET on `/logout` goes to
+the profile page.
+
 ## Running it locally
 
 ```bash
