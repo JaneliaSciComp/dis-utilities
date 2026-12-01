@@ -2,11 +2,11 @@ Flask==3.0.3
 Flask-Cors
 apispec>=6.0
 pyOpenSSL
-gunicorn==22.0.0
+gunicorn==27.0.1
 mysqlclient==2.1.1
 pandas
 openpyxl
-pymongo==4.4.0
+pymongo==4.20.2
 python-dateutil
 git+https://github.com/JaneliaSciComp/jrc_common.git
 git+https://github.com/JaneliaSciComp/doi_common.git
