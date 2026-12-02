@@ -2408,7 +2408,8 @@ def render_error(title, err, severity='error'):
         Returns:
           Rendered error page
     """
-    return render_error(title, severity, err)
+    return render_template('error.html', urlroot=request.url_root,
+                           title=render_warning(title, severity), message=error_message(err))
 
 
 def inspect_error(err, errtype):
