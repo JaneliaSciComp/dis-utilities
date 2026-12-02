@@ -47,6 +47,7 @@ from packaging.version import Version
 import jrc_common.jrc_common as JRC
 import doi_common.doi_common as DL
 import dis_plots as DP
+import dis_cff
 from dis_html import (TOPIC_MIN_CONFIDENCE, DOWNLOAD_ICON, NAV, add_jrc_fields, add_subjects, cell,
                       column_toggles, create_downloadable, dloop, doi_link, fcell, filter_frame,
                       generate_navbar as _generate_navbar, get_license,
@@ -72,7 +73,7 @@ from dis_state import CVTERM, PROJECT
 # on the image. feat -> minor, everything else -> patch, in the same commit as
 # the change. Forgetting is survivable: ocbuild warns that the tag already
 # exists in the ImageStream rather than silently overwriting it.
-__version__ = "120.147.1"
+__version__ = "120.148.0"
 # Database
 DB = {}
 INSENSITIVE = Collation(locale='en', strength=CollationStrength.PRIMARY)
@@ -25203,8 +25204,570 @@ def orcid_run_bulk_search():
                                          title="ORCID bulk search", html=pre+html,
                                          navbar=generate_navbar('Authorship')))
 
+CFF_ORCID_PATTERN = r"(https?://orcid\.org/)?[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9Xx]"
+
+CFF_RESULT_JS = """
+<script>
+function cffDownload() {
+  var text = document.getElementById('cfftext').textContent;
+  var link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([text], {type: 'text/yaml'}));
+  link.download = 'CITATION.cff';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+</script>
+"""
+
+CFF_SELECT_JS = """
+<script>
+(function () {
+  var table = document.getElementById('cffpeople');
+  var form = document.getElementById('cff_select_form');
+  function renumber() {
+    var n = 1;
+    table.querySelectorAll('tbody tr').forEach(function (tr) {
+      var pos = tr.querySelector('.cff-pos');
+      if (pos) { pos.value = n; n += 1; }
+    });
+  }
+  table.addEventListener('click', function (e) {
+    var btn = e.target.closest('.cff-up, .cff-down');
+    if (!btn) { return; }
+    var tr = btn.closest('tr');
+    if (btn.classList.contains('cff-up') && tr.previousElementSibling) {
+      tr.parentNode.insertBefore(tr, tr.previousElementSibling);
+    }
+    if (btn.classList.contains('cff-down') && tr.nextElementSibling) {
+      tr.parentNode.insertBefore(tr.nextElementSibling, tr);
+    }
+    renumber();
+  });
+  // An unchecked author needs no affiliation, so their dropdown must not
+  // block the form: not required, and disabled so it is not submitted.
+  table.addEventListener('change', function (e) {
+    var box = e.target.closest('.cff-use');
+    if (!box) { return; }
+    var sel = box.closest('tr').querySelector('select');
+    if (sel) { sel.required = box.checked; sel.disabled = !box.checked; }
+  });
+  form.querySelectorAll('.cff-use').forEach(function (box) {
+    box.dispatchEvent(new Event('change', {bubbles: true}));
+  });
+  form.addEventListener('submit', function (e) {
+    // With no contributors at all there is nothing to tick: the owner becomes the
+    // sole author, so only insist on a choice when there is one to make.
+    var any = !form.querySelector('.cff-use') || form.querySelector('.cff-use:checked')
+              || form.elements['extra'].value.trim();
+    var err = document.getElementById('cff_pick_error');
+    if (!any) { e.preventDefault(); err.style.display = 'block'; } else { err.style.display = 'none'; }
+  });
+})();
+</script>
+"""
+
+
+def cff_budget_html(result):
+    ''' One line saying how many GitHub requests are left, and whose allowance
+        Keyword arguments:
+          result: a result or state dict with remaining, limit, authenticated, expires, whose
+        Returns:
+          HTML, or '' when GitHub did not say
+    '''
+    # The values travel through the browser (the state field), so none is trusted
+    # to be a number or well-formed: a bad one drops the line, never the page.
+    try:
+        if result.get('remaining') is None:
+            return ''
+        whose = str(result.get('whose') or (
+            "the server's token" if os.environ.get('GITHUB_TOKEN')
+            else 'no token: shared by everyone using this server'))
+        limit = f" of {int(result['limit']):,}" if result.get('limit') else ''
+        expiry = ''
+        if result.get('authenticated'):
+            exp = result.get('expires')
+            if not exp:
+                expiry = '; token has no expiry'
+            elif exp['days'] is None:
+                expiry = f"; token expires {escape(str(exp['date']))}"
+            else:
+                expiry = f"; token expires {escape(str(exp['date']))} ({int(exp['days'])} days)"
+        return ("<div style='font-size:0.85em; color:#a8c4e0; margin:6px 0'>GitHub requests "
+                f"left this hour: <b>{int(result['remaining']):,}</b>{limit} "
+                f"({escape(whose)}{expiry})</div>")
+    except (TypeError, ValueError, KeyError):
+        return ''
+
+
+def cff_warnings_html(warnings):
+    ''' Warnings as a stack of small banners '''
+    return ''.join(render_warning(warn, 'warning', 'sm') for warn in warnings)
+
+
+def cff_selection_html(state):
+    ''' Step two of the CITATION.cff builder: who is an author, in what order, and
+        the file's license and keywords. The page carries the gathered data back in
+        one hidden field, so building the file makes no further GitHub requests.
+        Keyword arguments:
+          state: dis_cff.gather output
+        Returns:
+          HTML
+    '''
+    hidden = ("<input type='hidden' name='build' value='1'><input type='hidden' name='state' "
+              f"value='{escape(json.dumps(state, separators=(',', ':')))}'>")
+    rows = []
+    for pos, person in enumerate(state['people'], start=1):
+        login = escape(person['login'])
+        if person['alumni']:
+            aff = (f"<select name='aff_{login}' class='form-select form-select-sm' required "
+                   "style='max-width:420px'><option value='' selected disabled>Choose current "
+                   "affiliation...</option>"
+                   f"<option value='janelia'>{escape(dis_cff.JANELIA_AFFILIATION)}</option>"
+                   "<option value='none'>No affiliation</option></select>")
+            aff = safe(f"{tiny_badge('alumni', 'Former employee')} {aff}")
+        else:
+            aff = person.get('affiliation') or ''
+        order = safe(f"<input type='number' class='cff-pos form-control form-control-sm' "
+                     f"name='pos_{login}' value='{pos}' min='1' "
+                     "style='width:4.5em; display:inline-block'> "
+                     "<button type='button' class='btn btn-sm btn-outline-secondary cff-up' "
+                     "title='Move up'>&#9650;</button><button type='button' "
+                     "class='btn btn-sm btn-outline-secondary cff-down' title='Move down'>"
+                     "&#9660;</button>")
+        # No GitHub name means nothing to cite and nothing to look up, so the
+        # person starts unchecked (a handle is not an author name). Typing a
+        # name below and ticking the box makes them an author.
+        box = safe(f"<input type='checkbox' class='cff-use' name='use' value='{login}'"
+                   f"{' checked' if person.get('name') else ''}>")
+        name = safe(f"<input type='text' class='form-control form-control-sm' "
+                    f"name='name_{login}' value='{escape(person.get('name') or '')}' "
+                    "style='min-width:11em'>")
+        orcid = safe(f"<input type='text' class='form-control form-control-sm' "
+                     f"name='orcid_{login}' value='{escape(person.get('orcid') or '')}' "
+                     f"pattern='{CFF_ORCID_PATTERN}' title='0000-0000-0000-0000' "
+                     "style='min-width:15em'>")
+        rows.append([order, box, person['login'], name,
+                     cell(f"{person['contributions']:,}", sort=person['contributions'],
+                          align='right'), orcid, aff, person.get('note') or ''])
+    table = render_table(['Order', 'Author', 'GitHub login', 'Name', 'Commits', 'ORCID',
+                          'Current affiliation', 'Note'], rows, table_id='cffpeople',
+                         css='standard-scroll')
+    details = ("<div style='display:flex; gap:24px; flex-wrap:wrap; margin:12px 0'>"
+               "<div><label for='cff_license' style='display:block'>License (SPDX identifier; "
+               "blank for none)</label><input class='form-control' style='width:260px' "
+               f"id='cff_license' name='license' value='{escape(state.get('license') or '')}' "
+               "pattern='[A-Za-z0-9.+\\-]*' placeholder='BSD-3-Clause'></div>"
+               "<div><label for='cff_keywords' style='display:block'>Keywords "
+               "(comma-separated)</label><input class='form-control' style='width:420px' "
+               "id='cff_keywords' name='keywords' "
+               f"value='{escape(', '.join(state.get('topics') or []))}'></div></div>")
+    extra = ("<div style='margin:14px 0'><label for='cff_extra' style='display:block'>Add "
+             "authors with no commits (one per line: <code>Given Family | ORCID | "
+             "affiliation</code>, the last two optional)</label><textarea class='form-control' "
+             "id='cff_extra' name='extra' rows='3' style='max-width:720px' "
+             "placeholder='Ann Lee | 0000-0002-1825-0097 | Example University'></textarea></div>")
+    bots = ''
+    if state['bots']:
+        bots = ("<div style='font-size:0.85em; color:#a8c4e0'>Skipped automatically (bots): "
+                f"{escape(', '.join(bot['login'] for bot in state['bots']))}</div>")
+    return (f"<h4>{escape(state['repo'])}</h4>{cff_budget_html(state)}"
+            f"{cff_warnings_html(state['warnings'])}"
+            "<div style='font-size:0.9em; color:#a8c4e0; max-width:760px; margin-bottom:10px'>"
+            "Uncheck anyone who should not be listed as an author, correct names and ORCID "
+            "iDs, and use the arrows to set the order. For a former Janelia employee, choose "
+            "whether their affiliation is still Janelia.</div>"
+            f"<form method='post' action='/cff' id='cff_select_form'>{hidden}{details}{table}"
+            f"{bots}{extra}"
+            "<div id='cff_pick_error' class='text-danger' role='alert' style='display:none; "
+            "margin-bottom:8px'>Select at least one author, or add one below.</div>"
+            "<button type='submit' class='btn btn-primary'>Build CITATION.cff</button> "
+            "<a href='/cff' class='btn btn-link'>Start over</a></form>" + CFF_SELECT_JS)
+
+
+def cff_result_block(text):
+    ''' The finished file with Copy and Download buttons
+        Keyword arguments:
+          text: CITATION.cff content
+        Returns:
+          HTML
+    '''
+    return ("<div style='margin:8px 0'><button class='btn btn-secondary btn-sm' "
+            "onclick=\"navigator.clipboard.writeText(document.getElementById('cfftext')"
+            ".textContent)\">Copy</button> <button class='btn btn-secondary btn-sm' "
+            "onclick='cffDownload()'>Download</button> Save as <code>CITATION.cff</code> in "
+            "the repository root.</div>"
+            "<pre id='cfftext' style='background:#111; padding:12px; max-width:900px; "
+            f"overflow:auto'>{escape(text)}</pre>" + CFF_RESULT_JS)
+
+
+def cff_update_form_html(repo='', content='', version='', released='', today=False, doi=''):
+    ''' The form that changes only the version, date and DOI of an existing file
+        Keyword arguments:
+          repo, content, version, released, today, doi: values to pre-fill
+        Returns:
+          HTML
+    '''
+    def field(label, name, value, placeholder='', width='360px'):
+        return (f"<div style='margin-bottom:10px'><label for='u_{name}' style='display:block'>"
+                f"{label}</label><input class='form-control' style='max-width:{width}' "
+                f"type='text' id='u_{name}' name='{name}' value='{escape(value)}' "
+                f"placeholder='{escape(placeholder)}'></div>")
+    return ("<hr><h4>Update an existing CITATION.cff</h4>"
+            "<div style='font-size:0.9em; color:#a8c4e0; max-width:720px; margin-bottom:12px'>"
+            "For a new release: changes only the version, release date and DOI. Everything "
+            "else in the file, including comments and hand edits, is left exactly as it is. "
+            "Paste the file, or give a repository to read its current CITATION.cff from "
+            "(no GitHub token or allowance needed).</div>"
+            "<form method='post' action='/cff_update'>"
+            + field('Repository (to read its CITATION.cff when nothing is pasted)', 'repo', repo,
+                    'https://github.com/owner/repo', '520px')
+            + "<div style='margin-bottom:10px'><label for='u_content' style='display:block'>"
+            + "CITATION.cff</label><textarea class='form-control' id='u_content' "
+            + "name='content' rows='8' style='max-width:720px; font-family:monospace' "
+            + f"placeholder='Paste the file here'>{escape(content)}</textarea></div>"
+            + field('New version', 'version', version, 'v1.2.3')
+            + field('Release date', 'released', released, 'YYYY-MM-DD')
+            + "<div class='form-check' style='margin-bottom:10px'><input "
+            + f"class='form-check-input' type='checkbox' id='u_today' name='today' value='1'"
+            + f"{' checked' if today else ''}><label class='form-check-label' for='u_today'>"
+            + "Use today's date</label></div>"
+            + field('DOI of the software (the one that covers all versions, if there is one)',
+                    'doi', doi, '10.5281/zenodo.1234567', '520px')
+            + "<button type='submit' class='btn btn-primary'>Update CITATION.cff</button>"
+            + "</form>")
+
+
+def cff_page(html):
+    ''' A CITATION.cff builder response, sent no-store because the form may carry
+        a GitHub token.
+        Keyword arguments:
+          html: page body
+        Returns:
+          Response
+    '''
+    resp = make_response(render_template('general.html', urlroot=request.url_root,
+                                         title="CITATION.cff builder", html=html,
+                                         navbar=generate_navbar('Tools')))
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+def cff_find_doi(value):
+    ''' A record from the DIS dois collection (DOIs are stored lower case, so an
+        exact match uses the index)
+        Keyword arguments:
+          value: normalized DOI
+        Returns:
+          Record or None
+    '''
+    return DB['dis'].dois.find_one({'doi': value})
+
+
+def cff_roster():
+    ''' The DIS author roster as a look-up for the CITATION.cff builder '''
+    def by_family(family):
+        return list(DB['dis'].orcid.find(
+            {'family': {'$regex': f"^{re.escape(family)}$", '$options': 'i'}},
+            {'orcid': 1, 'given': 1, 'family': 1, 'alumni': 1, 'workerType': 1}))
+    return dis_cff.roster_lookup_factory(by_family)
+
+
+def cff_choice(form):
+    ''' The user's choices from the step-two form, as dis_cff.build wants them
+        Keyword arguments:
+          form: request.form
+        Returns:
+          choice dict
+    '''
+    def by_prefix(prefix):
+        return {key[len(prefix):]: val for key, val in form.items() if key.startswith(prefix)}
+    return {'include': set(form.getlist('use')), 'affiliation': by_prefix('aff_'),
+            'names': by_prefix('name_'), 'orcids': by_prefix('orcid_'),
+            'order': by_prefix('pos_'), 'extra': form.get('extra') or '',
+            'license': form.get('license') or '', 'keywords': form.get('keywords') or ''}
+
+
+CFF_TOKEN_JS = """
+<script>
+(function () {
+  var KEY = 'dis_cff_github_token';
+  var tok = document.getElementById('cff_token');
+  var rem = document.getElementById('cff_remember');
+  var form = document.getElementById('cff_form');
+  var forget = document.getElementById('cff_forget');
+  function get() { try { return localStorage.getItem(KEY) || ''; } catch (e) { return ''; } }
+  function put(v) { try { localStorage.setItem(KEY, v); } catch (e) {} }
+  function drop() { try { localStorage.removeItem(KEY); } catch (e) {} }
+  var repo = document.getElementById('repo');
+  var repoErr = document.getElementById('cff_repo_error');
+  var status = document.getElementById('cff_token_status');
+  // owner/repo, or a github.com URL (which may carry more path, ?query or #fragment,
+  // as when copied from the browser's address bar).
+  var REPO = /^(?:(?:https?:\\/\\/(?:www\\.)?github\\.com[:\\/])[A-Za-z0-9][A-Za-z0-9._-]*\\/[A-Za-z0-9._-]+?(?:\\.git)?(?:[\\/?#]\\S*)?|[A-Za-z0-9][A-Za-z0-9._-]*\\/[A-Za-z0-9._-]+?(?:\\.git)?\\/?)$/;
+  function say(text, color) { status.textContent = text; status.style.color = color || '#a8c4e0'; }
+  function check() {
+    var value = tok.value.trim();
+    if (!value) { say(''); return; }
+    say('Checking token...');
+    fetch('/cff_token_status', {method: 'POST', credentials: 'same-origin',
+                                body: new URLSearchParams({token: value})})
+      .then(function (r) { return r.json(); })
+      .then(function (d) {
+        if (!d.valid) { say(d.message || 'GitHub did not accept this token.', '#e74c3c'); return; }
+        var text, color;
+        if (!d.expires) { text = 'Token works; it has no expiry.'; }
+        else if (d.expires.days === null) { text = 'Token works; expires ' + d.expires.date + '.'; }
+        else if (d.expires.days < 0) { text = 'Token expired on ' + d.expires.date + '.'; color = '#e74c3c'; }
+        else {
+          text = 'Token works; expires ' + d.expires.date + ' (' + d.expires.days + ' day'
+               + (d.expires.days === 1 ? '' : 's') + ').';
+          if (d.expires.days <= 14) { color = 'goldenrod'; }
+        }
+        if (d.remaining !== null && d.remaining !== undefined) {
+          text += ' ' + d.remaining.toLocaleString() + ' of ' + d.limit.toLocaleString()
+                + ' requests left this hour.';
+        }
+        say(text, color);
+      })
+      .catch(function () { say('Could not check the token.', 'goldenrod'); });
+  }
+  var saved = get();
+  if (saved && !tok.value) { tok.value = saved; rem.checked = true; }
+  if (saved) { forget.style.display = 'inline-block'; }
+  if (tok.value) { check(); }
+  tok.addEventListener('change', check);
+  repo.addEventListener('input', function () { repoErr.style.display = 'none'; });
+  form.addEventListener('submit', function (event) {
+    var text = repo.value.trim();
+    if (!text || !REPO.test(text)) {
+      event.preventDefault();
+      repoErr.textContent = text
+        ? 'That does not look like a GitHub repository. Use https://github.com/owner/repo or owner/repo.'
+        : 'Enter a GitHub repository, for example https://github.com/JaneliaSciComp/dis-utilities.';
+      repoErr.style.display = 'block';
+      repo.focus();
+      return;
+    }
+    if (rem.checked && tok.value) { put(tok.value); } else { drop(); }
+  });
+  forget.addEventListener('click', function () {
+    drop(); tok.value = ''; rem.checked = false; forget.style.display = 'none'; say('');
+  });
+})();
+</script>
+"""
+
+
+@app.route('/cff_token_status', methods=['POST'])
+@restricted
+def cff_token_status():
+    '''
+    Say whether a GitHub token works, when it expires and what is left of its allowance
+    ---
+    tags:
+      - Tools
+    responses:
+      '200':
+        description: JSON {valid, expires, remaining, limit} or {valid: false, message}
+    '''
+    try:
+        status = dis_cff.token_status(request.form.get('token'))
+    except dis_cff.CffError as err:
+        status = {'valid': False, 'message': str(err)}
+    except Exception as err:  # pylint: disable=broad-exception-caught
+        print(f"CITATION.cff token check failed: {type(err).__name__}")
+        status = {'valid': False, 'message': 'Could not check the token'}
+    resp = jsonify(status)
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+@app.route('/cff', methods=['GET', 'POST'])
+@restricted
+def cff_builder():
+    '''
+    Build a CITATION.cff for a GitHub repository
+    ---
+    tags:
+      - Tools
+    parameters:
+      - in: query
+        name: repo
+        schema:
+          type: string
+        description: GitHub URL or owner/repo (GET only pre-fills the form)
+    responses:
+      '200':
+        description: HTML form; a POST builds the file
+    '''
+    # The forms are POSTed so the user's GitHub token never appears in a URL
+    # (logs, history, Referer). A GET only pre-fills the form.
+    posted = request.method == 'POST'
+    src = request.form if posted else request.args
+    repo = (src.get('repo') or '').strip()
+    version = (src.get('version') or '').strip()
+    released = (src.get('released') or '').strip()
+    affiliation = (src.get('affiliation') or '').strip()
+    emails = src.get('emails') == '1'
+    doi = (src.get('doi') or '').strip()
+    cite_doi = (src.get('cite_doi') or '').strip()
+    token = (request.form.get('token') or '').strip() if posted else ''
+    endpoint_access()
+
+    def field(label, name, value, placeholder='', width='360px'):
+        return (f"<div style='margin-bottom:10px'><label for='{name}' style='display:block'>"
+                f"{label}</label><input class='form-control' style='max-width:{width}' "
+                f"type='text' id='{name}' name='{name}' value='{escape(value)}' "
+                f"placeholder='{escape(placeholder)}'></div>")
+    form = ("<form method='post' action='/cff' id='cff_form'>"
+            + field('GitHub repository', 'repo', repo, 'https://github.com/owner/repo', '520px')
+            + "<div id='cff_repo_error' class='text-danger' role='alert' "
+            + "style='display:none; margin:-4px 0 10px'></div>"
+            + field('Version (blank: latest release)', 'version', version, 'v1.2.3')
+            + field('Release date (blank: latest release)', 'released', released, 'YYYY-MM-DD')
+            + field('Affiliation for every person (blank: DIS roster, then GitHub profile)',
+                    'affiliation', affiliation, '', '520px')
+            + field("The software's own DOI (optional): an archive of this software from "
+                    "Zenodo, figshare, Code Ocean, OSF or similar. Prefer the DOI that covers "
+                    "all versions. It may be minted later.", 'doi', doi,
+                    '10.5281/zenodo.1234567', '520px')
+            + field('A paper to cite with the software (optional DOI; becomes '
+                    'preferred-citation)', 'cite_doi', cite_doi, '10.1234/example', '520px')
+            + "<div class='form-check' style='margin-bottom:12px'><input class='form-check-input'"
+            + f" type='checkbox' id='emails' name='emails' value='1'{' checked' if emails else ''}>"
+            + "<label class='form-check-label' for='emails'>Include public profile email "
+            + "addresses</label></div>"
+            + "<div style='margin-bottom:12px'><label for='cff_token' style='display:block'>"
+            + "Your GitHub token (optional)</label><input class='form-control' "
+            + "style='max-width:520px' type='password' id='cff_token' name='token' "
+            + "autocomplete='off' placeholder='github_pat_...'>"
+            + "<div class='form-check' style='margin-top:4px'><input class='form-check-input' "
+            + "type='checkbox' id='cff_remember'><label class='form-check-label' "
+            + "for='cff_remember'>Remember on this browser</label> "
+            + "<button type='button' id='cff_forget' class='btn btn-link btn-sm' "
+            + "style='display:none'>Forget</button></div>"
+            + "<div id='cff_token_status' style='font-size:0.9em; margin-top:4px' "
+            + "aria-live='polite'></div>"
+            + "<div style='font-size:0.85em; color:#a8c4e0; max-width:620px'>Without one, "
+            + "requests share GitHub's limit of 60 an hour for this whole server, and may fail. "
+            + "A token gives you your own 5,000 an hour. Use a fine-grained token with "
+            + "<b>public repositories (read-only)</b> and no other permissions. It is sent to "
+            + "GitHub only, is not stored by DIS, and is kept in this browser only if you "
+            + "tick Remember.</div></div>"
+            + "<button type='submit' class='btn btn-primary'>Build CITATION.cff</button></form>"
+            + CFF_TOKEN_JS)
+    intro = ("<div style='font-size:0.9em; color:#a8c4e0; max-width:720px; margin-bottom:14px'>"
+             "Builds a CITATION.cff from a public GitHub repository's metadata and contributors. "
+             "ORCID iDs come from each contributor's GitHub profile and the DIS author roster, "
+             "which also supplies the Janelia affiliation. Check the contributor table: whether "
+             "someone is an author is your judgment, not the tool's.</div>")
+    html = intro + form + cff_update_form_html()
+    if not posted:
+        return cff_page(html)
+    if request.form.get('build') == '1':
+        # Step two: make the file from the data step one gathered (no GitHub requests).
+        try:
+            state = json.loads(request.form.get('state') or '')
+        except ValueError:
+            state = None
+        try:
+            result = dis_cff.build(state, cff_choice(request.form))
+        except dis_cff.CffError as err:
+            try:
+                dis_cff.check_state(state)
+            except dis_cff.CffError:
+                return cff_page(html + render_warning(str(err)))
+            try:
+                return cff_page(render_warning(str(err)) + cff_selection_html(state))
+            except Exception as rerr:  # pylint: disable=broad-exception-caught
+                # Step two is drawn from browser-supplied data; if even that fails, start over.
+                print(f"CITATION.cff step two failed: {type(rerr).__name__}")
+                return cff_page(html + render_warning('Could not redraw the author list; '
+                                                      'please start over'))
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            # The state travels through the browser; a damaged value must not be a 500.
+            print(f"CITATION.cff build failed: {type(err).__name__}")
+            return cff_page(html + render_warning('Could not build the file from that data; '
+                                                  'please start over'))
+        trows = [[row['login'], row['name'],
+                  cell(f"{row['contributions']:,}", sort=row['contributions'], align='right'),
+                  row['became'], row['orcid'], row['affiliation'], row['note']]
+                 for row in result['table']]
+        table = render_table(['GitHub login', 'Name', 'Commits', 'Became', 'ORCID', 'Affiliation',
+                              'Note'], trows, table_id='cfftable',
+                             css='tablesorter standard-scroll')
+        return cff_page(f"<h4>{escape(result['repo'])}</h4>{cff_budget_html(result)}"
+                        f"{cff_warnings_html(result['warnings'])}"
+                        f"{cff_result_block(result['cff'])}"
+                        f"<h5>Contributors considered</h5>{table}")
+    if not repo:
+        return cff_page(html + render_warning('Enter a GitHub repository'))
+    # Step one: read GitHub, the roster and the DOI registrars once.
+    try:
+        # The user's own token, else the server's shared one (if configured).
+        result = dis_cff.generate(repo, roster=cff_roster(),
+                                  token=token or os.environ.get('GITHUB_TOKEN'),
+                                  version=version, released=released, affiliation=affiliation,
+                                  include_emails=emails, doi=doi, cite_doi=cite_doi,
+                                  find_doi=cff_find_doi, guess_datacite=DL.is_datacite)
+    except dis_cff.CffError as err:
+        return cff_page(html + render_warning(str(err)))
+    except Exception as err:  # pylint: disable=broad-exception-caught
+        # Never echo the exception: a requests error can carry request details.
+        print(f"CITATION.cff builder failed: {type(err).__name__}")
+        return cff_page(html + render_warning('Unexpected error while reading the repository; '
+                                              'it has been logged. Please try again.'))
+    state = result['state']
+    state['whose'] = 'your token' if token else (
+        "the server's token" if os.environ.get('GITHUB_TOKEN')
+        else 'no token: shared by everyone using this server')
+    return cff_page(cff_selection_html(state))
+
+
+@app.route('/cff_update', methods=['POST'])
+@restricted
+def cff_update():
+    '''
+    Change only the version, date and DOI of an existing CITATION.cff
+    ---
+    tags:
+      - Tools
+    responses:
+      '200':
+        description: HTML with the updated file
+    '''
+    repo = (request.form.get('repo') or '').strip()
+    content = request.form.get('content') or ''
+    version = (request.form.get('version') or '').strip()
+    released = (request.form.get('released') or '').strip()
+    today = request.form.get('today') == '1'
+    doi = (request.form.get('doi') or '').strip()
+    endpoint_access()
+    form = cff_update_form_html(repo, content, version, released, today, doi)
+    try:
+        if len(content) > dis_cff.MAX_CFF_BYTES:
+            raise dis_cff.CffError('That CITATION.cff is too large')
+        if not content.strip() and repo:
+            owner, name = dis_cff.parse_repo(repo)
+            content = dis_cff.existing_cff(owner, name) or ''
+            if not content:
+                raise dis_cff.CffError(f"No CITATION.cff was found in {owner}/{name} "
+                                       "(on its default branch)")
+        result = dis_cff.update_text(content, version, released, today, doi,
+                                     find_doi=cff_find_doi, guess_datacite=DL.is_datacite)
+    except dis_cff.CffError as err:
+        return cff_page(render_warning(str(err)) + form)
+    changed = ', '.join(f"{key} = {val}" for key, val in result['changes'].items())
+    return cff_page(f"<h4>Updated CITATION.cff</h4>"
+                    f"<div style='margin:6px 0'>Changed: <code>{escape(changed)}</code>. "
+                    "Nothing else in the file was touched.</div>"
+                    f"{cff_warnings_html(result['warnings'])}"
+                    f"{cff_result_block(result['cff'])}{form}")
+
+
 # ******************************************************************************
-# * UI endpoints (External systems)                                            *
+# * UI endpoints (External systems)                                          *
 # ******************************************************************************
 
 @app.route('/orgs')
