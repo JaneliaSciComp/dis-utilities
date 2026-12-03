@@ -572,6 +572,16 @@ hr {border-color: var(--muted-border);
   font-size: 0.9em;
 }
 
+/* Sample text in the CITATION.cff forms ("v1.2.3", "YYYY-MM-DD"). Bootstrap's
+   placeholder gray is close to typed text, so a hint could be mistaken for an
+   entry; this is clearly lighter. */
+.cff-form .form-control::placeholder {
+  color: #a9b0b7;
+  opacity: 1;
+  /* The token field hides what is typed (-webkit-text-security); its hint stays readable */
+  -webkit-text-security: none;
+}
+
 /* Callouts (dis_html.callout): a message that must not be read past. A tinted
    block with an accent bar, an icon and a bold lead-in. An error means it did
    not go ahead; a warning means it did, but something looks off. The icons and

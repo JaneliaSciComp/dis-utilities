@@ -48,7 +48,8 @@ import jrc_common.jrc_common as JRC
 import doi_common.doi_common as DL
 import dis_plots as DP
 import dis_cff
-from dis_html import (TOPIC_MIN_CONFIDENCE, DOWNLOAD_ICON, NAV, add_jrc_fields, add_subjects, cell,
+from dis_html import (TOPIC_MIN_CONFIDENCE, DOWNLOAD_ICON, NAV, add_jrc_fields, add_subjects,
+                      callout, cell,
                       column_toggles, create_downloadable, dloop, doi_link, fcell, filter_frame,
                       generate_navbar as _generate_navbar, get_license,
                       oa_status_rank, registrar_switch, render_table, render_warning,
@@ -73,7 +74,7 @@ from dis_state import CVTERM, PROJECT
 # on the image. feat -> minor, everything else -> patch, in the same commit as
 # the change. Forgetting is survivable: ocbuild warns that the tag already
 # exists in the ImageStream rather than silently overwriting it.
-__version__ = "120.148.0"
+__version__ = "120.149.0"
 # Database
 DB = {}
 INSENSITIVE = Collation(locale='en', strength=CollationStrength.PRIMARY)
@@ -25300,9 +25301,37 @@ def cff_budget_html(result):
         return ''
 
 
-def cff_warnings_html(warnings):
-    ''' Warnings as a stack of small banners '''
-    return ''.join(render_warning(warn, 'warning', 'sm') for warn in warnings)
+def cff_warnings_html(warnings, heading='{n} to check'):
+    ''' Warnings as one callout. A warning did not stop anything: the heading says
+        what went ahead, and the list says what looks off.
+        Keyword arguments:
+          warnings: list of messages
+          heading: the callout's heading, with {n} for "1 thing" or "3 things"
+        Returns:
+          HTML, or '' when there are no warnings
+    '''
+    if not warnings:
+        return ''
+    count = f"{len(warnings)} thing{'' if len(warnings) == 1 else 's'}"
+    return callout(heading.format(n=count), 'warning', warnings)
+
+
+def cff_error_html(err):
+    ''' An error as a callout. An error stopped the work: nothing was built or changed.
+        Keyword arguments:
+          err: the message, or a CffError (the problems of a file that failed
+               validation are listed one per line)
+        Returns:
+          HTML
+    '''
+    problems = getattr(err, 'problems', None)
+    if not problems:
+        return callout(str(err), 'error')
+    if problems[-1].startswith('...and '):      # the list was cut short (see dis_cff.problems)
+        count = f"More than {dis_cff.MAX_PROBLEMS} problems"
+    else:
+        count = f"{len(problems)} problem{'' if len(problems) == 1 else 's'}"
+    return callout(f"{err.summary}. {count} to fix", 'error', problems)
 
 
 def cff_selection_html(state):
@@ -25362,6 +25391,22 @@ def cff_selection_html(state):
                "(comma-separated)</label><input class='form-control' style='width:420px' "
                "id='cff_keywords' name='keywords' "
                f"value='{escape(', '.join(state.get('topics') or []))}'></div></div>")
+    # No DOI was typed and Zenodo archives this repository: offer its DOI, ticked. The
+    # state came back through the browser, so the DOI is shown only if it is Zenodo's shape.
+    found = state.get('found_doi')
+    if not state.get('doi') and isinstance(found, dict) \
+            and dis_cff.ZENODO_DOI.match(str(found.get('doi') or '')):
+        covers = 'it covers every version' if found.get('all_versions') \
+            else 'it is the DOI of one version, as Zenodo gave no DOI for all versions'
+        latest = f"; the latest archived version is {escape(str(found['version']))}" \
+            if found.get('version') else ''
+        details += ("<div class='form-check' style='margin:0 0 12px; max-width:760px'>"
+                    "<input class='form-check-input' type='checkbox' id='cff_found_doi' "
+                    "name='use_found_doi' value='1' checked><label class='form-check-label' "
+                    "for='cff_found_doi'>Write the DOI Zenodo holds for this repository as the "
+                    f"software's DOI: <a href='https://doi.org/{escape(found['doi'])}' "
+                    f"target='_blank' rel='noopener noreferrer'>{escape(found['doi'])}</a> "
+                    f"({covers}{latest})</label></div>")
     extra = ("<div style='margin:14px 0'><label for='cff_extra' style='display:block'>Add "
              "authors with no commits (one per line: <code>Given Family | ORCID | "
              "affiliation</code>, the last two optional)</label><textarea class='form-control' "
@@ -25369,42 +25414,258 @@ def cff_selection_html(state):
              "placeholder='Ann Lee | 0000-0002-1825-0097 | Example University'></textarea></div>")
     bots = ''
     if state['bots']:
-        bots = ("<div style='font-size:0.85em; color:#a8c4e0'>Skipped automatically (bots): "
-                f"{escape(', '.join(bot['login'] for bot in state['bots']))}</div>")
+        skipped = ', '.join(bot['login'] + (' (AI tool)' if bot.get('ai') else '')
+                            for bot in state['bots'])
+        bots = ("<div style='font-size:0.85em; color:#a8c4e0'>Skipped automatically (bots, and "
+                f"AI tools, which are not listed as authors): {escape(skipped)}</div>")
     return (f"<h4>{escape(state['repo'])}</h4>{cff_budget_html(state)}"
-            f"{cff_warnings_html(state['warnings'])}"
+            f"{cff_warnings_html(state['warnings'], '{n} to check before you build the file')}"
             "<div style='font-size:0.9em; color:#a8c4e0; max-width:760px; margin-bottom:10px'>"
             "Uncheck anyone who should not be listed as an author, correct names and ORCID "
             "iDs, and use the arrows to set the order. For a former Janelia employee, choose "
             "whether their affiliation is still Janelia.</div>"
-            f"<form method='post' action='/cff' id='cff_select_form'>{hidden}{details}{table}"
+            "<form method='post' action='/cff' id='cff_select_form' class='cff-form'>"
+            f"{hidden}{details}{table}"
             f"{bots}{extra}"
-            "<div id='cff_pick_error' class='text-danger' role='alert' style='display:none; "
-            "margin-bottom:8px'>Select at least one author, or add one below.</div>"
+            "<div id='cff_pick_error' style='display:none'>"
+            f"{callout('Select at least one author, or add one below.')}</div>"
             "<button type='submit' class='btn btn-primary'>Build CITATION.cff</button> "
             "<a href='/cff' class='btn btn-link'>Start over</a></form>" + CFF_SELECT_JS)
 
 
-def cff_result_block(text):
-    ''' The finished file with Copy and Download buttons
+# GitHub answers a longer address than this with an error page rather than the editor.
+CFF_MAX_GITHUB_URL = 6000
+
+
+def cff_github_link(text, repo, branch='', has_cff=None):
+    ''' A button that takes the finished file to GitHub, signed in as whoever clicks it:
+        nothing is written from here and no token is involved. GitHub fills in the text
+        of a new file from the link; it has no such thing for a file that exists, so
+        there the link opens the file and the text is put on the clipboard to paste.
+        The repository and branch may have come back through the browser, so the
+        repository is parsed again and the branch is percent-encoded.
         Keyword arguments:
           text: CITATION.cff content
+          repo: owner/repo (blank: no button)
+          branch: the default branch (needed to create or edit a file)
+          has_cff: the repository has a CITATION.cff (None: not known)
+        Returns:
+          Tuple of the button's label, its address and what it does, or None
+    '''
+    try:
+        owner, name = dis_cff.parse_repo(repo or '')
+    except dis_cff.CffError:
+        return None
+    base = f"https://github.com/{owner}/{name}"
+    branch = quote(str(branch or ''), safe='/')
+    if has_cff is False and branch:
+        href = f"{base}/new/{branch}?filename=CITATION.cff&value={quote(text, safe='')}"
+        label, says = 'Create on GitHub', ("opens GitHub's new-file page with the name and "
+                                           "text filled in; review and commit it there")
+        if len(href) > CFF_MAX_GITHUB_URL:
+            href = f"{base}/new/{branch}?filename=CITATION.cff"
+            says = ("opens GitHub's new-file page with the name filled in; the file is too "
+                    "long to send in a link, so it is copied for you to paste there")
+    elif has_cff is False:
+        return None     # a new file, but where to put it is not known
+    elif has_cff and branch:
+        href = f"{base}/edit/{branch}/CITATION.cff"
+        label, says = 'Edit on GitHub', ("opens the existing file's editor on GitHub; the new "
+                                         "text is copied, so select everything there and paste")
+    else:
+        href = f"{base}/blob/HEAD/CITATION.cff"
+        label, says = 'Open on GitHub', ("opens the repository's current file; the new text is "
+                                         "copied, so edit the file there and paste over it")
+    return label, href, says
+
+
+def cff_result_block(text, repo='', branch='', has_cff=None):
+    ''' The finished file with Copy and Download buttons and, when the repository is
+        known, one that takes it to GitHub
+        Keyword arguments:
+          text: CITATION.cff content
+          repo, branch, has_cff: as for cff_github_link
         Returns:
           HTML
     '''
-    return ("<div style='margin:8px 0'><button class='btn btn-secondary btn-sm' "
+    button = says = ''
+    link = cff_github_link(text, repo, branch, has_cff)
+    if link:
+        # Every one of them also copies the text, so pasting works whatever GitHub does
+        # with the link.
+        # color: the site's link color would otherwise show through, unreadable on the button
+        button = (f" <a class='btn btn-secondary btn-sm' id='cff_github' style='color:#fff' "
+                  f"href='{escape(link[1])}' target='_blank' rel='noopener noreferrer' "
+                  "onclick=\"navigator.clipboard.writeText(document.getElementById('cfftext')"
+                  f".textContent)\">{link[0]}</a>")
+        says = f" <b>{link[0]}</b> {link[2]}."
+    return ("<div style='margin:8px 0; max-width:900px'><button class='btn btn-secondary btn-sm' "
             "onclick=\"navigator.clipboard.writeText(document.getElementById('cfftext')"
             ".textContent)\">Copy</button> <button class='btn btn-secondary btn-sm' "
-            "onclick='cffDownload()'>Download</button> Save as <code>CITATION.cff</code> in "
-            "the repository root.</div>"
+            f"onclick='cffDownload()'>Download</button>{button} Save as "
+            f"<code>CITATION.cff</code> in the repository root.{says}</div>"
             "<pre id='cfftext' style='background:#111; padding:12px; max-width:900px; "
             f"overflow:auto'>{escape(text)}</pre>" + CFF_RESULT_JS)
 
 
-def cff_update_form_html(repo='', content='', version='', released='', today=False, doi=''):
-    ''' The form that changes only the version, date and DOI of an existing file
+# A GitHub token is a secret but not this site's sign-in password. In a type='password'
+# field the browser's password manager takes the form for the DIS sign-in: it fills the
+# saved ORCID iD into the text box just above the token (the paper to cite, or the
+# repository) and offers to save the token as the DIS password. So the field is ordinary
+# text that CSS hides, and it is marked for password managers to leave alone. The
+# browser keeps nothing (autocomplete off) and, as before, no value is ever written
+# into it by the server.
+CFF_TOKEN_FIELD = ("type='text' name='token' autocomplete='off' autocorrect='off' "
+                   "autocapitalize='off' spellcheck='false' data-1p-ignore "
+                   "data-lpignore='true' data-bwignore='true' data-form-type='other' "
+                   "placeholder='github_pat_...' "
+                   "style='max-width:520px; -webkit-text-security:disc'")
+
+# One checker for both forms' token fields: whether GitHub accepts the token and whether
+# the token can read the repository typed beside it. Each form includes this before its
+# own script, so it is defined once per page whichever form comes first.
+CFF_TOKEN_CHECK_JS = """
+<script>
+window.disCffRepoOk = window.disCffRepoOk || function (text) {
+  // owner/repo, or a github.com URL (which may carry more path, ?query or #fragment,
+  // as when copied from the browser's address bar).
+  return /^(?:(?:https?:\\/\\/(?:www\\.)?github\\.com[:\\/])[A-Za-z0-9][A-Za-z0-9._-]*\\/[A-Za-z0-9._-]+?(?:\\.git)?(?:[\\/?#]\\S*)?|[A-Za-z0-9][A-Za-z0-9._-]*\\/[A-Za-z0-9._-]+?(?:\\.git)?\\/?)$/.test(text);
+};
+// o: tok and repo (the two fields), status and access (the two lines under the token)
+window.disCffTokenLine = window.disCffTokenLine || function (o) {
+  var asked = 0, timer = null, holdUntil = 0;
+  // The token field is plain text that CSS hides (see CFF_TOKEN_FIELD). A browser that
+  // cannot hide it that way gets a password field instead: hidden matters more.
+  if (!(window.CSS && CSS.supports && CSS.supports('-webkit-text-security', 'disc'))) {
+    o.tok.type = 'password';
+  }
+  // Nothing may move while a button is being pressed. Leaving a field to press a button
+  // fires the field's change event between mouse-down and mouse-up; a line that appears
+  // or grows then shifts the button from under the pointer and the browser drops the
+  // click, so the button has to be pressed twice. Every change to the lines therefore
+  // waits out a hold that starts when a submit button goes down and ends just after
+  // the pointer comes up again (or after a few seconds, should that never be seen).
+  function paint(mine, draw) {
+    var wait = holdUntil - Date.now();
+    if (wait > 0) { setTimeout(function () { paint(mine, draw); }, Math.min(wait, 100)); return; }
+    if (mine === asked) { draw(); }
+  }
+  function say(text, color) { o.status.textContent = text; o.status.style.color = color || '#a8c4e0'; }
+  function sayAccess(text, color) { o.access.textContent = text; o.access.style.color = color || '#a8c4e0'; }
+  // With a token in the field both lines keep their height even when blank, so an
+  // answer arriving a moment later does not push the buttons down either.
+  function reserve(on) { o.status.style.minHeight = o.access.style.minHeight = on ? '1.5em' : ''; }
+  function show(d) {
+    if (!d.valid) { say(d.message || 'GitHub did not accept this token.', '#e74c3c'); sayAccess(''); return; }
+    var text, color;
+    // "Valid", not "works": GitHub accepts it, which says nothing about what it can read.
+    if (!d.expires) { text = 'Token is valid; it has no expiry.'; }
+    else if (d.expires.days === null) { text = 'Token is valid; expires ' + d.expires.date + '.'; }
+    else if (d.expires.days < 0) { text = 'Token expired on ' + d.expires.date + '.'; color = '#e74c3c'; }
+    else {
+      text = 'Token is valid; expires ' + d.expires.date + ' (' + d.expires.days + ' day'
+           + (d.expires.days === 1 ? '' : 's') + ').';
+      if (d.expires.days <= 14) { color = 'goldenrod'; }
+    }
+    if (d.remaining !== null && d.remaining !== undefined) {
+      text += ' ' + d.remaining.toLocaleString() + ' of ' + d.limit.toLocaleString()
+            + ' requests left this hour.';
+    }
+    say(text, color);
+    // The second line always says something, in one line unless there is a problem, so
+    // the token line never changes length and nothing below it moves when a repository
+    // is typed.
+    if (d.expires && d.expires.days < 0) { sayAccess(''); return; }
+    if (!d.repo) {
+      sayAccess('Which repositories it can read depends on the access it was given.');
+      return;
+    }
+    if (d.repo.readable) {
+      sayAccess('It can read ' + d.repo.name + (d.repo.private ? ' (private).' : '.'), '#9be89b');
+    } else if (d.repo.note) {
+      sayAccess('It cannot read ' + d.repo.name + ': ' + d.repo.note, '#e74c3c');
+    } else {
+      sayAccess('It cannot see ' + d.repo.name + ': that repository does not exist, or it is '
+                + 'private and this token was not given access to it. A token limited to '
+                + 'public repositories cannot read a private one, even one you own.', '#e74c3c');
+    }
+  }
+  function check(repoOnly) {
+    var value = o.tok.value.trim();
+    var mine = ++asked;  // only the newest answer is shown: the fields can change while one is on its way
+    clearTimeout(timer);
+    if (!value) { paint(mine, function () { reserve(false); say(''); sayAccess(''); }); return; }
+    var sent = {token: value};
+    var where = o.repo.value.trim();
+    if (where && window.disCffRepoOk(where)) { sent.repo = where; }
+    paint(mine, function () {
+      reserve(true);
+      // Only the repository changed: the token line stands until the answer replaces it.
+      if (repoOnly && o.status.textContent) { sayAccess(sent.repo ? 'Checking the repository...' : ''); }
+      else { say('Checking token...'); sayAccess(''); }
+    });
+    fetch('/cff_token_status', {method: 'POST', credentials: 'same-origin',
+                                body: new URLSearchParams(sent)})
+      .then(function (r) { return r.json(); })
+      .then(function (d) { paint(mine, function () { show(d); }); })
+      .catch(function () {
+        paint(mine, function () { say('Could not check the token.', 'goldenrod'); sayAccess(''); });
+      });
+  }
+  o.tok.addEventListener('change', function () { check(false); });
+  // The repository changed, so what the lines said about the old one no longer holds.
+  // Asked once the typing pauses, not on every key.
+  o.repo.addEventListener('input', function () {
+    clearTimeout(timer);
+    if (o.tok.value.trim()) { timer = setTimeout(function () { check(true); }, 700); }
+  });
+  function hold() { holdUntil = Date.now() + 3000; }
+  // The click follows the release at once, so a moment after it is soon enough.
+  function release() { holdUntil = Math.min(holdUntil, Date.now() + 150); }
+  o.tok.form.querySelectorAll("button[type='submit']").forEach(function (button) {
+    button.addEventListener('pointerdown', hold);
+    button.addEventListener('mousedown', hold);
+  });
+  ['pointerup', 'mouseup', 'pointercancel'].forEach(function (kind) {
+    window.addEventListener(kind, release);
+  });
+  return {check: check,
+          clear: function () { asked++; clearTimeout(timer); reserve(false); say(''); sayAccess(''); }};
+};
+</script>
+"""
+
+# The update form's token field starts empty on every page (the server never writes a
+# token into HTML). Fill it from the token remembered on this browser, or, at submit,
+# from the one typed into the build form on the same page.
+CFF_UPDATE_TOKEN_JS = """
+<script>
+(function () {
+  var tok = document.getElementById('u_token');
+  if (!tok) { return; }
+  var saved = '';
+  try { saved = localStorage.getItem('dis_cff_github_token') || ''; } catch (e) {}
+  if (saved && !tok.value) { tok.value = saved; }
+  var line = window.disCffTokenLine({tok: tok, repo: document.getElementById('u_repo'),
+                                     status: document.getElementById('u_token_status'),
+                                     access: document.getElementById('u_token_repo')});
+  if (tok.value) { line.check(false); }
+  tok.form.addEventListener('submit', function () {
+    var main = document.getElementById('cff_token');
+    if (!tok.value && main && main.value) { tok.value = main.value; }
+  });
+})();
+</script>
+"""
+
+
+def cff_update_form_html(repo='', content='', version='', released='', today=False, doi='',
+                         notice=''):
+    ''' The form that changes only the version, date and DOI of an existing file.
+        It posts to #cff_update so the browser comes back to this section, not the top.
         Keyword arguments:
           repo, content, version, released, today, doi: values to pre-fill
+          notice: HTML to show under the heading (an error, or what was loaded)
         Returns:
           HTML
     '''
@@ -25413,29 +25674,110 @@ def cff_update_form_html(repo='', content='', version='', released='', today=Fal
                 f"{label}</label><input class='form-control' style='max-width:{width}' "
                 f"type='text' id='u_{name}' name='{name}' value='{escape(value)}' "
                 f"placeholder='{escape(placeholder)}'></div>")
-    return ("<hr><h4>Update an existing CITATION.cff</h4>"
-            "<div style='font-size:0.9em; color:#a8c4e0; max-width:720px; margin-bottom:12px'>"
-            "For a new release: changes only the version, release date and DOI. Everything "
-            "else in the file, including comments and hand edits, is left exactly as it is. "
-            "Paste the file, or give a repository to read its current CITATION.cff from "
-            "(no GitHub token or allowance needed).</div>"
-            "<form method='post' action='/cff_update'>"
-            + field('Repository (to read its CITATION.cff when nothing is pasted)', 'repo', repo,
-                    'https://github.com/owner/repo', '520px')
+    return ("<hr><h4 id='cff_update'>Update an existing CITATION.cff</h4>"
+            + notice
+            + "<div style='font-size:0.9em; color:#a8c4e0; max-width:720px; margin-bottom:12px'>"
+            "For a new release: fill in any of the version, release date and DOI to set them. "
+            "Everything else in the file, including comments and hand edits, is left exactly "
+            "as it is. Paste the file, or give a repository and click <b>Load from GitHub</b> "
+            "to read its current CITATION.cff (a public repository needs no token; a private "
+            "one needs a token of yours that can read it). You can "
+            "also edit the text yourself: leave all three blank and Update checks the file "
+            "against the official CFF 1.2.0 schema and hands it back as it is. Either way "
+            "the result is checked, and nothing is returned that does not pass. Update never "
+            "changes who the authors are: <b>Check for new contributors</b> lists the people "
+            "GitHub credits with commits who are not among the file's authors.</div>"
+            "<form method='post' action='/cff_update#cff_update' class='cff-form'>"
+            # A form's first submit button is what Enter in a text box presses. Keep that
+            # as Update (this one is invisible and skipped by Tab), not Load.
+            "<button type='submit' class='sr-only' tabindex='-1' aria-hidden='true'>"
+            "Update CITATION.cff</button>"
+            "<div style='margin-bottom:10px'><label for='u_repo' style='display:block'>"
+            "Repository</label><div style='display:flex; gap:8px; flex-wrap:wrap; "
+            "max-width:720px'><input class='form-control' style='max-width:520px; "
+            "flex:1 1 280px' type='text' id='u_repo' name='repo' "
+            f"value='{escape(repo)}' placeholder='https://github.com/owner/repo'>"
+            "<button type='submit' name='fetch' value='1' class='btn btn-secondary'>"
+            "Load from GitHub</button>"
+            "<button type='submit' name='whonew' value='1' class='btn btn-secondary'>"
+            "Check for new contributors</button></div></div>"
+            # The token is never written back into the page: the field always starts empty
+            # and the browser fills it (CFF_UPDATE_TOKEN_JS) if the user had it remembered.
+            "<div style='margin-bottom:10px'><label for='u_token' style='display:block'>"
+            "Your GitHub token (optional; needed for a private repository)</label>"
+            f"<input class='form-control' id='u_token' {CFF_TOKEN_FIELD}>"
+            "<div id='u_token_status' style='font-size:0.9em; margin-top:4px' "
+            "aria-live='polite'></div>"
+            "<div id='u_token_repo' style='font-size:0.9em; max-width:620px' "
+            "aria-live='polite'></div>"
+            "<div style='font-size:0.85em; color:#a8c4e0; max-width:620px; margin-top:4px'>"
+            "For a private repository it must be able to read the repository (a fine-grained "
+            "token: that repository selected, with <b>Contents: read-only</b>). Checking for "
+            "new contributors makes GitHub requests, which a token of yours takes from your own "
+            "allowance. It is sent to GitHub only and is not "
+            "stored by DIS. A token remembered on this browser is filled in for you.</div></div>"
             + "<div style='margin-bottom:10px'><label for='u_content' style='display:block'>"
             + "CITATION.cff</label><textarea class='form-control' id='u_content' "
             + "name='content' rows='8' style='max-width:720px; font-family:monospace' "
-            + f"placeholder='Paste the file here'>{escape(content)}</textarea></div>"
+            + "placeholder='Paste the file here, or load it from GitHub above'>"
+            + f"{escape(content)}</textarea></div>"
             + field('New version', 'version', version, 'v1.2.3')
             + field('Release date', 'released', released, 'YYYY-MM-DD')
             + "<div class='form-check' style='margin-bottom:10px'><input "
-            + f"class='form-check-input' type='checkbox' id='u_today' name='today' value='1'"
+            + "class='form-check-input' type='checkbox' id='u_today' name='today' value='1'"
             + f"{' checked' if today else ''}><label class='form-check-label' for='u_today'>"
             + "Use today's date</label></div>"
             + field('DOI of the software (the one that covers all versions, if there is one)',
                     'doi', doi, '10.5281/zenodo.1234567', '520px')
             + "<button type='submit' class='btn btn-primary'>Update CITATION.cff</button>"
-            + "</form>")
+            + "</form>" + CFF_TOKEN_CHECK_JS + CFF_UPDATE_TOKEN_JS)
+
+
+def cff_whonew_html(found, loaded):
+    ''' What the Check for new contributors button found
+        Keyword arguments:
+          found: dis_cff.new_contributors output
+          loaded: the file was read from the repository because the box was empty
+        Returns:
+          HTML
+    '''
+    repo = found['repo']
+    people = f"{found['considered']} contributor{'' if found['considered'] == 1 else 's'}"
+    scope = ' (the most active ones; the rest were not compared)' if found['capped'] else ''
+    lead = f"Loaded the CITATION.cff from {repo}. " if loaded else ''
+    budget = cff_budget_html(found)
+    if not found['new']:
+        return callout(f"{lead}GitHub lists {people} for {repo}{scope}, and all of them are "
+                       "already among the file's authors. Bots and AI tools are not counted.",
+                       'success') + budget
+    items = []
+    for per in found['new']:
+        who = f"{per['name']} ({per['login']})" if per['name'] else per['login']
+        commits = f"{per['contributions']:,} commit{'' if per['contributions'] == 1 else 's'}"
+        items.append(f"{who}, {commits}" + (f": {per['note']}" if per['note'] else ''))
+    if found['considered'] == 1:
+        said = f"The only contributor GitHub lists for {repo} is"
+    else:
+        said = (f"{len(found['new'])} of the {people} GitHub lists for {repo}{scope} "
+                f"{'is' if len(found['new']) == 1 else 'are'}")
+    html = callout(f"{lead}{said} not among the file's authors", 'warning', items) + budget
+    if found.get('failures'):
+        html += ("<div style='font-size:0.85em; color:goldenrod; margin:6px 0'>The DIS roster "
+                 f"could not be consulted for {int(found['failures'])} contributor(s); their "
+                 "ORCID and affiliation come from GitHub only.</div>")
+    if found['snippet']:
+        html += ("<div style='font-size:0.9em; color:#a8c4e0; max-width:720px; margin:6px 0'>"
+                 "Whether they are authors is your judgment, not the tool's. To add any of "
+                 "them, paste their lines at the end of the <code>authors</code> list in the "
+                 "box below, then click Update: the result is checked as usual. Names are "
+                 "matched by ORCID iD, GitHub login and name, so someone listed under a very "
+                 "different name can appear here although they are in the file.</div>"
+                 "<div style='margin:6px 0'><button type='button' "
+                 "class='btn btn-secondary btn-sm' onclick=\"navigator.clipboard.writeText("
+                 "document.getElementById('cffnew').textContent)\">Copy entries</button></div>"
+                 "<pre id='cffnew' style='background:#111; padding:12px; max-width:720px; "
+                 f"overflow:auto'>{escape(found['snippet'])}</pre>")
+    return html
 
 
 def cff_page(html):
@@ -25464,6 +25806,31 @@ def cff_find_doi(value):
     return DB['dis'].dois.find_one({'doi': value})
 
 
+def cff_existing(repo, token=''):
+    ''' The CITATION.cff on a repository's default branch. A public repository's file
+        is read from raw.githubusercontent.com, which is not the GitHub API, so no
+        token or allowance is involved. A private one is read as the user's token.
+        Keyword arguments:
+          repo: URL or owner/repo
+          token: the user's own GitHub token, as typed (never the server's shared
+                 one, which would show a private file to someone who cannot open it)
+        Returns:
+          Tuple: owner/name, file text
+    '''
+    owner, name = dis_cff.parse_repo(repo)
+    token = dis_cff.valid_token(token)
+    content = dis_cff.existing_cff(owner, name, token)
+    if not content:
+        hint = ("If the repository is private, the token must be able to read it "
+                "(a fine-grained token: that repository selected, with Contents: read-only)."
+                if token else
+                "If the repository is private, enter a GitHub token of your own that can "
+                "read it.")
+        raise dis_cff.CffError(f"No CITATION.cff was found in {owner}/{name} "
+                               f"(on its default branch). {hint}")
+    return f"{owner}/{name}", content
+
+
 def cff_roster():
     ''' The DIS author roster as a look-up for the CITATION.cff builder '''
     def by_family(family):
@@ -25485,7 +25852,9 @@ def cff_choice(form):
     return {'include': set(form.getlist('use')), 'affiliation': by_prefix('aff_'),
             'names': by_prefix('name_'), 'orcids': by_prefix('orcid_'),
             'order': by_prefix('pos_'), 'extra': form.get('extra') or '',
-            'license': form.get('license') or '', 'keywords': form.get('keywords') or ''}
+            'license': form.get('license') or '', 'keywords': form.get('keywords') or '',
+            # An unticked box is simply absent from the form: that declines the DOI
+            'found_doi': form.get('use_found_doi') == '1'}
 
 
 CFF_TOKEN_JS = """
@@ -25501,46 +25870,19 @@ CFF_TOKEN_JS = """
   function drop() { try { localStorage.removeItem(KEY); } catch (e) {} }
   var repo = document.getElementById('repo');
   var repoErr = document.getElementById('cff_repo_error');
-  var status = document.getElementById('cff_token_status');
-  // owner/repo, or a github.com URL (which may carry more path, ?query or #fragment,
-  // as when copied from the browser's address bar).
-  var REPO = /^(?:(?:https?:\\/\\/(?:www\\.)?github\\.com[:\\/])[A-Za-z0-9][A-Za-z0-9._-]*\\/[A-Za-z0-9._-]+?(?:\\.git)?(?:[\\/?#]\\S*)?|[A-Za-z0-9][A-Za-z0-9._-]*\\/[A-Za-z0-9._-]+?(?:\\.git)?\\/?)$/;
-  function say(text, color) { status.textContent = text; status.style.color = color || '#a8c4e0'; }
-  function check() {
-    var value = tok.value.trim();
-    if (!value) { say(''); return; }
-    say('Checking token...');
-    fetch('/cff_token_status', {method: 'POST', credentials: 'same-origin',
-                                body: new URLSearchParams({token: value})})
-      .then(function (r) { return r.json(); })
-      .then(function (d) {
-        if (!d.valid) { say(d.message || 'GitHub did not accept this token.', '#e74c3c'); return; }
-        var text, color;
-        if (!d.expires) { text = 'Token works; it has no expiry.'; }
-        else if (d.expires.days === null) { text = 'Token works; expires ' + d.expires.date + '.'; }
-        else if (d.expires.days < 0) { text = 'Token expired on ' + d.expires.date + '.'; color = '#e74c3c'; }
-        else {
-          text = 'Token works; expires ' + d.expires.date + ' (' + d.expires.days + ' day'
-               + (d.expires.days === 1 ? '' : 's') + ').';
-          if (d.expires.days <= 14) { color = 'goldenrod'; }
-        }
-        if (d.remaining !== null && d.remaining !== undefined) {
-          text += ' ' + d.remaining.toLocaleString() + ' of ' + d.limit.toLocaleString()
-                + ' requests left this hour.';
-        }
-        say(text, color);
-      })
-      .catch(function () { say('Could not check the token.', 'goldenrod'); });
-  }
+  // Two lines under the token: whether GitHub accepts it, and whether it can read the
+  // repository in the form (a valid token may still be limited to public repositories).
+  var line = window.disCffTokenLine({tok: tok, repo: repo,
+                                     status: document.getElementById('cff_token_status'),
+                                     access: document.getElementById('cff_token_repo')});
   var saved = get();
   if (saved && !tok.value) { tok.value = saved; rem.checked = true; }
   if (saved) { forget.style.display = 'inline-block'; }
-  if (tok.value) { check(); }
-  tok.addEventListener('change', check);
+  if (tok.value) { line.check(false); }
   repo.addEventListener('input', function () { repoErr.style.display = 'none'; });
   form.addEventListener('submit', function (event) {
     var text = repo.value.trim();
-    if (!text || !REPO.test(text)) {
+    if (!text || !window.disCffRepoOk(text)) {
       event.preventDefault();
       repoErr.textContent = text
         ? 'That does not look like a GitHub repository. Use https://github.com/owner/repo or owner/repo.'
@@ -25552,7 +25894,7 @@ CFF_TOKEN_JS = """
     if (rem.checked && tok.value) { put(tok.value); } else { drop(); }
   });
   forget.addEventListener('click', function () {
-    drop(); tok.value = ''; rem.checked = false; forget.style.display = 'none'; say('');
+    drop(); tok.value = ''; rem.checked = false; forget.style.display = 'none'; line.clear();
   });
 })();
 </script>
@@ -25563,16 +25905,19 @@ CFF_TOKEN_JS = """
 @restricted
 def cff_token_status():
     '''
-    Say whether a GitHub token works, when it expires and what is left of its allowance
+    Say whether GitHub accepts a token, when it expires, what is left of its allowance
+    and, given a repository, whether the token can read it
     ---
     tags:
       - Tools
     responses:
       '200':
-        description: JSON {valid, expires, remaining, limit} or {valid: false, message}
+        description: JSON {valid, expires, remaining, limit, repo} or {valid: false, message}
     '''
     try:
-        status = dis_cff.token_status(request.form.get('token'))
+        # The repository is tried as the caller's own token only, so the answer shows
+        # nothing that token's holder could not already see.
+        status = dis_cff.token_status(request.form.get('token'), request.form.get('repo'))
     except dis_cff.CffError as err:
         status = {'valid': False, 'message': str(err)}
     except Exception as err:  # pylint: disable=broad-exception-caught
@@ -25581,6 +25926,71 @@ def cff_token_status():
     resp = jsonify(status)
     resp.headers['Cache-Control'] = 'no-store'
     return resp
+
+
+def cff_main_html(repo='', version='', released='', affiliation='', emails=False, doi='',
+                  cite_doi=''):
+    ''' The top of the CITATION.cff page: what the tool does, and the form that builds a file
+        Keyword arguments:
+          repo, version, released, affiliation, emails, doi, cite_doi: values to pre-fill
+        Returns:
+          HTML
+    '''
+    def field(label, name, value, placeholder='', width='360px'):
+        return (f"<div style='margin-bottom:10px'><label for='{name}' style='display:block'>"
+                f"{label}</label><input class='form-control' style='max-width:{width}' "
+                f"type='text' id='{name}' name='{name}' value='{escape(value)}' "
+                f"placeholder='{escape(placeholder)}'></div>")
+    form = ("<form method='post' action='/cff' id='cff_form' class='cff-form'>"
+            + field('GitHub repository', 'repo', repo, 'https://github.com/owner/repo', '520px')
+            + "<div id='cff_repo_error' class='text-danger' role='alert' "
+            + "style='display:none; margin:-4px 0 10px'></div>"
+            + field('Version (blank: latest release)', 'version', version, 'v1.2.3')
+            + field('Release date (blank: latest release)', 'released', released, 'YYYY-MM-DD')
+            + field('Affiliation for every person (blank: DIS roster, then GitHub profile)',
+                    'affiliation', affiliation, '', '520px')
+            + field("The software's own DOI (optional): an archive of this software from "
+                    "Zenodo, figshare, Code Ocean, OSF or similar. Prefer the DOI that covers "
+                    "all versions. It may be minted later. Left blank, Zenodo is asked "
+                    "whether it archives this repository, and its DOI is offered on the "
+                    "next page.", 'doi', doi,
+                    '10.5281/zenodo.1234567', '520px')
+            + field('A paper to cite with the software (optional DOI; becomes '
+                    'preferred-citation)', 'cite_doi', cite_doi, '10.1234/example', '520px')
+            + "<div class='form-check' style='margin-bottom:12px'><input class='form-check-input'"
+            + f" type='checkbox' id='emails' name='emails' value='1'{' checked' if emails else ''}>"
+            + "<label class='form-check-label' for='emails'>Include public profile email "
+            + "addresses</label></div>"
+            + "<div style='margin-bottom:12px'><label for='cff_token' style='display:block'>"
+            + "Your GitHub token (optional; needed for a private repository)</label>"
+            + f"<input class='form-control' id='cff_token' {CFF_TOKEN_FIELD}>"
+            + "<div class='form-check' style='margin-top:4px'><input class='form-check-input' "
+            + "type='checkbox' id='cff_remember'><label class='form-check-label' "
+            + "for='cff_remember'>Remember on this browser</label> "
+            + "<button type='button' id='cff_forget' class='btn btn-link btn-sm' "
+            + "style='display:none'>Forget</button></div>"
+            + "<div id='cff_token_status' style='font-size:0.9em; margin-top:4px' "
+            + "aria-live='polite'></div>"
+            + "<div id='cff_token_repo' style='font-size:0.9em; max-width:620px' "
+            + "aria-live='polite'></div>"
+            + "<div style='font-size:0.85em; color:#a8c4e0; max-width:620px'>Without one, "
+            + "requests share GitHub's limit of 60 an hour for this whole server, and may fail. "
+            + "A token gives you your own 5,000 an hour. For public repositories, use a "
+            + "fine-grained token with <b>public repositories (read-only)</b> and no other "
+            + "permissions. For a private repository the token must be able to read it: a "
+            + "fine-grained token with the repository's owner as its resource owner, that "
+            + "repository selected, and <b>Contents: read-only</b>. It is sent to "
+            + "GitHub only, is not stored by DIS, and is kept in this browser only if you "
+            + "tick Remember.</div></div>"
+            + "<button type='submit' class='btn btn-primary'>Build CITATION.cff</button></form>"
+            + CFF_TOKEN_CHECK_JS + CFF_TOKEN_JS)
+    intro = ("<div style='font-size:0.9em; color:#a8c4e0; max-width:720px; margin-bottom:14px'>"
+             "Builds a CITATION.cff from a GitHub repository's metadata and contributors (a "
+             "private repository needs a token of yours that can read it). "
+             "ORCID iDs come from each contributor's GitHub profile and the DIS author roster, "
+             "which also supplies the Janelia affiliation. Check the contributor table: whether "
+             "someone is an author is your judgment, not the tool's.</div>")
+    return intro + form
 
 
 @app.route('/cff', methods=['GET', 'POST'])
@@ -25614,55 +26024,9 @@ def cff_builder():
     cite_doi = (src.get('cite_doi') or '').strip()
     token = (request.form.get('token') or '').strip() if posted else ''
     endpoint_access()
-
-    def field(label, name, value, placeholder='', width='360px'):
-        return (f"<div style='margin-bottom:10px'><label for='{name}' style='display:block'>"
-                f"{label}</label><input class='form-control' style='max-width:{width}' "
-                f"type='text' id='{name}' name='{name}' value='{escape(value)}' "
-                f"placeholder='{escape(placeholder)}'></div>")
-    form = ("<form method='post' action='/cff' id='cff_form'>"
-            + field('GitHub repository', 'repo', repo, 'https://github.com/owner/repo', '520px')
-            + "<div id='cff_repo_error' class='text-danger' role='alert' "
-            + "style='display:none; margin:-4px 0 10px'></div>"
-            + field('Version (blank: latest release)', 'version', version, 'v1.2.3')
-            + field('Release date (blank: latest release)', 'released', released, 'YYYY-MM-DD')
-            + field('Affiliation for every person (blank: DIS roster, then GitHub profile)',
-                    'affiliation', affiliation, '', '520px')
-            + field("The software's own DOI (optional): an archive of this software from "
-                    "Zenodo, figshare, Code Ocean, OSF or similar. Prefer the DOI that covers "
-                    "all versions. It may be minted later.", 'doi', doi,
-                    '10.5281/zenodo.1234567', '520px')
-            + field('A paper to cite with the software (optional DOI; becomes '
-                    'preferred-citation)', 'cite_doi', cite_doi, '10.1234/example', '520px')
-            + "<div class='form-check' style='margin-bottom:12px'><input class='form-check-input'"
-            + f" type='checkbox' id='emails' name='emails' value='1'{' checked' if emails else ''}>"
-            + "<label class='form-check-label' for='emails'>Include public profile email "
-            + "addresses</label></div>"
-            + "<div style='margin-bottom:12px'><label for='cff_token' style='display:block'>"
-            + "Your GitHub token (optional)</label><input class='form-control' "
-            + "style='max-width:520px' type='password' id='cff_token' name='token' "
-            + "autocomplete='off' placeholder='github_pat_...'>"
-            + "<div class='form-check' style='margin-top:4px'><input class='form-check-input' "
-            + "type='checkbox' id='cff_remember'><label class='form-check-label' "
-            + "for='cff_remember'>Remember on this browser</label> "
-            + "<button type='button' id='cff_forget' class='btn btn-link btn-sm' "
-            + "style='display:none'>Forget</button></div>"
-            + "<div id='cff_token_status' style='font-size:0.9em; margin-top:4px' "
-            + "aria-live='polite'></div>"
-            + "<div style='font-size:0.85em; color:#a8c4e0; max-width:620px'>Without one, "
-            + "requests share GitHub's limit of 60 an hour for this whole server, and may fail. "
-            + "A token gives you your own 5,000 an hour. Use a fine-grained token with "
-            + "<b>public repositories (read-only)</b> and no other permissions. It is sent to "
-            + "GitHub only, is not stored by DIS, and is kept in this browser only if you "
-            + "tick Remember.</div></div>"
-            + "<button type='submit' class='btn btn-primary'>Build CITATION.cff</button></form>"
-            + CFF_TOKEN_JS)
-    intro = ("<div style='font-size:0.9em; color:#a8c4e0; max-width:720px; margin-bottom:14px'>"
-             "Builds a CITATION.cff from a public GitHub repository's metadata and contributors. "
-             "ORCID iDs come from each contributor's GitHub profile and the DIS author roster, "
-             "which also supplies the Janelia affiliation. Check the contributor table: whether "
-             "someone is an author is your judgment, not the tool's.</div>")
-    html = intro + form + cff_update_form_html()
+    # A message goes above the forms, where it is seen; below them it sat under the fold.
+    html = (cff_main_html(repo, version, released, affiliation, emails, doi, cite_doi)
+            + cff_update_form_html())
     if not posted:
         return cff_page(html)
     if request.form.get('build') == '1':
@@ -25677,19 +26041,19 @@ def cff_builder():
             try:
                 dis_cff.check_state(state)
             except dis_cff.CffError:
-                return cff_page(html + render_warning(str(err)))
+                return cff_page(cff_error_html(err) + html)
             try:
-                return cff_page(render_warning(str(err)) + cff_selection_html(state))
+                return cff_page(cff_error_html(err) + cff_selection_html(state))
             except Exception as rerr:  # pylint: disable=broad-exception-caught
                 # Step two is drawn from browser-supplied data; if even that fails, start over.
                 print(f"CITATION.cff step two failed: {type(rerr).__name__}")
-                return cff_page(html + render_warning('Could not redraw the author list; '
-                                                      'please start over'))
+                return cff_page(cff_error_html('Could not redraw the author list; '
+                                               'please start over') + html)
         except Exception as err:  # pylint: disable=broad-exception-caught
             # The state travels through the browser; a damaged value must not be a 500.
             print(f"CITATION.cff build failed: {type(err).__name__}")
-            return cff_page(html + render_warning('Could not build the file from that data; '
-                                                  'please start over'))
+            return cff_page(cff_error_html('Could not build the file from that data; '
+                                           'please start over') + html)
         trows = [[row['login'], row['name'],
                   cell(f"{row['contributions']:,}", sort=row['contributions'], align='right'),
                   row['became'], row['orcid'], row['affiliation'], row['note']]
@@ -25697,27 +26061,32 @@ def cff_builder():
         table = render_table(['GitHub login', 'Name', 'Commits', 'Became', 'ORCID', 'Affiliation',
                               'Note'], trows, table_id='cfftable',
                              css='tablesorter standard-scroll')
+        built = 'The file was built, with {n} to check'
         return cff_page(f"<h4>{escape(result['repo'])}</h4>{cff_budget_html(result)}"
-                        f"{cff_warnings_html(result['warnings'])}"
-                        f"{cff_result_block(result['cff'])}"
-                        f"<h5>Contributors considered</h5>{table}")
+                        f"{cff_warnings_html(result['warnings'], built)}"
+                        + cff_result_block(result['cff'], result['repo'], result.get('branch'),
+                                           bool(result.get('has_cff')))
+                        + f"<h5>Contributors considered</h5>{table}")
     if not repo:
-        return cff_page(html + render_warning('Enter a GitHub repository'))
+        return cff_page(cff_error_html('Enter a GitHub repository') + html)
     # Step one: read GitHub, the roster and the DOI registrars once.
     try:
-        # The user's own token, else the server's shared one (if configured).
+        # The user's own token, else the server's shared one (if configured). Only the
+        # user's own may open a private repository (own_token): the shared one would
+        # show it to anyone who can reach this page.
         result = dis_cff.generate(repo, roster=cff_roster(),
                                   token=token or os.environ.get('GITHUB_TOKEN'),
                                   version=version, released=released, affiliation=affiliation,
                                   include_emails=emails, doi=doi, cite_doi=cite_doi,
-                                  find_doi=cff_find_doi, guess_datacite=DL.is_datacite)
+                                  find_doi=cff_find_doi, guess_datacite=DL.is_datacite,
+                                  own_token=bool(token))
     except dis_cff.CffError as err:
-        return cff_page(html + render_warning(str(err)))
+        return cff_page(cff_error_html(err) + html)
     except Exception as err:  # pylint: disable=broad-exception-caught
         # Never echo the exception: a requests error can carry request details.
         print(f"CITATION.cff builder failed: {type(err).__name__}")
-        return cff_page(html + render_warning('Unexpected error while reading the repository; '
-                                              'it has been logged. Please try again.'))
+        return cff_page(cff_error_html('Unexpected error while reading the repository; '
+                                       'it has been logged. Please try again.') + html)
     state = result['state']
     state['whose'] = 'your token' if token else (
         "the server's token" if os.environ.get('GITHUB_TOKEN')
@@ -25743,27 +26112,79 @@ def cff_update():
     released = (request.form.get('released') or '').strip()
     today = request.form.get('today') == '1'
     doi = (request.form.get('doi') or '').strip()
+    # Only for reading a private repository's file; never written back into a page.
+    token = (request.form.get('token') or '').strip()
     endpoint_access()
-    form = cff_update_form_html(repo, content, version, released, today, doi)
+    typed = content
+
+    def whole_page(notice, text=None):
+        # The same page as /cff, scrolled to this section by the form's #cff_update, with
+        # the message under the heading. A bare update form, as this used to show, left
+        # the user on a page with no title, intro or build form.
+        return cff_page(cff_main_html() + cff_update_form_html(
+            repo, typed if text is None else text, version, released, today, doi, notice))
+
     try:
+        if request.form.get('fetch') == '1':
+            # The Load button: put the repository's file in the box and stop, so it can
+            # be read, and the new version and date entered, before anything changes.
+            if not repo:
+                raise dis_cff.CffError('Enter a repository to load its CITATION.cff from')
+            where, loaded = cff_existing(repo, token)
+            # Loading replaces the box, hand edits included: say so rather than lose them quietly.
+            replaced = ' This replaced the text that was in the box.' if typed.strip() else ''
+            return whole_page(callout(f"Loaded the CITATION.cff from {where}. Fill in any of "
+                                      "the version, release date and DOI, or edit the text in "
+                                      f"the box, then click Update.{replaced}",
+                                      'success'), loaded)
         if len(content) > dis_cff.MAX_CFF_BYTES:
             raise dis_cff.CffError('That CITATION.cff is too large')
+        if request.form.get('whonew') == '1':
+            # Who has commits but is not an author in the file. Changes nothing: the box
+            # stays as it is (or is filled from the repository if it was empty).
+            if not repo:
+                raise dis_cff.CffError('Enter the repository whose contributors should be '
+                                       'compared with the file')
+            loaded = None
+            if not content.strip():
+                _, content = cff_existing(repo, token)
+                loaded = content
+            # As for a build: the user's own token, else the server's, which never opens
+            # a private repository.
+            found = dis_cff.new_contributors(repo, content, roster=cff_roster(),
+                                             token=token or os.environ.get('GITHUB_TOKEN'),
+                                             own_token=bool(token))
+            found['whose'] = 'your token' if token else None
+            return whole_page(cff_whonew_html(found, loaded is not None), loaded)
         if not content.strip() and repo:
-            owner, name = dis_cff.parse_repo(repo)
-            content = dis_cff.existing_cff(owner, name) or ''
-            if not content:
-                raise dis_cff.CffError(f"No CITATION.cff was found in {owner}/{name} "
-                                       "(on its default branch)")
+            _, content = cff_existing(repo, token)
         result = dis_cff.update_text(content, version, released, today, doi,
                                      find_doi=cff_find_doi, guess_datacite=DL.is_datacite)
     except dis_cff.CffError as err:
-        return cff_page(render_warning(str(err)) + form)
-    changed = ', '.join(f"{key} = {val}" for key, val in result['changes'].items())
-    return cff_page(f"<h4>Updated CITATION.cff</h4>"
-                    f"<div style='margin:6px 0'>Changed: <code>{escape(changed)}</code>. "
-                    "Nothing else in the file was touched.</div>"
-                    f"{cff_warnings_html(result['warnings'])}"
-                    f"{cff_result_block(result['cff'])}{form}")
+        return whole_page(cff_error_html(err))
+    except Exception as err:  # pylint: disable=broad-exception-caught
+        # Never echo the exception: a requests error can carry request details.
+        print(f"CITATION.cff update failed: {type(err).__name__}")
+        return whole_page(cff_error_html('Unexpected error; it has been logged. '
+                                         'Please try again.'))
+    if result['changes']:
+        changed = ', '.join(f"{key} = {val}" for key, val in result['changes'].items())
+        went = 'The file was updated, with {n} to check'
+        heading = 'Updated CITATION.cff'
+        summary = (f"Changed: <code>{escape(changed)}</code>. "
+                   "Nothing else in the file was touched, and the result is valid CFF 1.2.0.")
+    else:
+        went = 'The file is valid, with {n} to check'
+        heading = 'CITATION.cff checked'
+        summary = ("No version, date or DOI was given, so none was set. The file is valid "
+                   "CFF 1.2.0 and is shown exactly as it was in the box, with any edits you "
+                   "made there.")
+    return cff_page(f"<h4>{heading}</h4><div style='margin:6px 0'>{summary}</div>"
+                    f"{cff_warnings_html(result['warnings'], went)}"
+                    # The branch is not known here, and the file may or may not be in the
+                    # repository yet, so the button only opens where it lives.
+                    + cff_result_block(result['cff'], repo)
+                    + cff_update_form_html(repo, typed, version, released, today, doi))
 
 
 # ******************************************************************************
