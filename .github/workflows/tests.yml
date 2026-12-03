@@ -43,12 +43,19 @@ jobs:
       # cutoff), and with those stubbed four persistence tests fail. Install the
       # real libraries so CI tests what production runs. Both are public, so no
       # credentials are needed; requests and the rest arrive transitively.
+      #
+      # The CITATION.cff tests (tests/test_dis_cff.py, tests/test_cff_pages.py)
+      # need what api/dis_cff.py imports, and Flask to drive the builder's
+      # pages. Without these four they skip rather than fail, so a run would
+      # pass without having tested them. Flask is pinned as api/requirements.txt
+      # pins it.
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install pytest \
             "git+https://github.com/JaneliaSciComp/jrc_common.git" \
-            "git+https://github.com/JaneliaSciComp/doi_common.git"
+            "git+https://github.com/JaneliaSciComp/doi_common.git" \
+            "Flask==3.0.3" PyYAML "jsonschema>=4" python-dateutil
 
       - name: Report versions
         run: pip list
