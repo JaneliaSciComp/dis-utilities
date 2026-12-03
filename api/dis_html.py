@@ -209,6 +209,47 @@ def render_warning(msg, severity='error', size='lg'):
                 + f"&nbsp;{escape(str(msg))}")
 
 
+# The icons are render_warning's, so a callout and an inline warning read as one family.
+CALLOUT_ICONS = {'error': 'exclamation-triangle', 'warning': 'exclamation-circle',
+                 'success': 'check-circle', 'info': 'circle-info'}
+CALLOUT_LABELS = {'error': 'Error', 'warning': 'Warning', 'success': '', 'info': 'Note'}
+
+
+def callout(message='', severity='error', items=None, label=None):
+    ''' A message that stands out from the page: a tinted block with an accent bar,
+        an icon and a bold lead-in ("Error:", "Warning:"). render_warning puts an
+        icon beside ordinary body text, which is easy to read past; this is for a
+        message the user must not miss. What the severities mean:
+          error: it did not go ahead, and something has to be fixed
+          warning: it went ahead, but something looks off
+          success, info: it went ahead; this is what happened
+        The styles are .callout in main.css.
+        Keyword arguments:
+          message: text after the lead-in (escaped). With items it becomes part of
+                   the bold heading ("Error: not updated. 2 problems to fix")
+          severity: error, warning, success or info
+          items: optional list of messages (escaped), shown one per line
+          label: the lead-in word when the severity's own is not wanted; '' for none
+        Returns:
+          Safe HTML
+    '''
+    if severity not in CALLOUT_ICONS:
+        severity = 'error'
+    lead = escape(str(CALLOUT_LABELS[severity] if label is None else label))
+    text = escape(str(message))
+    if items:
+        heading = ': '.join(part for part in (lead, text) if part)
+        body = (f"<span class='callout-label'>{heading}</span><ul>"
+                + ''.join(f"<li>{escape(str(item))}</li>" for item in items) + "</ul>")
+    else:
+        body = (f"<span class='callout-label'>{lead}:</span> " if lead else '') + text
+    # An error interrupts (alert); the others are announced when convenient (status).
+    role = 'alert' if severity == 'error' else 'status'
+    return Safe(f"<div class='callout callout-{severity}' role='{role}'>"
+                f"<span class='callout-icon'><span class='fas fa-{CALLOUT_ICONS[severity]}' "
+                f"aria-hidden='true'></span></span><div class='callout-body'>{body}</div></div>")
+
+
 # Open Access statuses ordered least → most restrictive, for status-card display
 OA_STATUS_ORDER = ('Diamond', 'Gold', 'Hybrid', 'Green', 'Bronze', 'Closed', 'Unknown')
 

@@ -572,6 +572,69 @@ hr {border-color: var(--muted-border);
   font-size: 0.9em;
 }
 
+/* Callouts (dis_html.callout): a message that must not be read past. A tinted
+   block with an accent bar, an icon and a bold lead-in. An error means it did
+   not go ahead; a warning means it did, but something looks off. The icons and
+   hues are render_warning's (red triangle, goldenrod circle, lime check). */
+.callout {
+  display: flex;
+  gap: 10px;
+  max-width: 900px;
+  margin: 10px 0 14px;
+  padding: 10px 14px;
+  border-left: 4px solid;
+}
+.callout-icon {
+  flex: none;
+  font-size: 1.25em;
+  line-height: 1.2;
+}
+/* The site-wide .fas rule makes icons white with a shadow; here the icon takes
+   the callout's own color. */
+.callout-icon .fas {
+  color: inherit;
+  text-shadow: none;
+}
+.callout-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.callout-label {
+  font-weight: 600;
+}
+.callout ul {
+  margin: 6px 0 0;
+  padding-left: 20px;
+}
+.callout li {
+  margin: 2px 0;
+}
+.callout-error {
+  border-color: #e74c3c;
+  background: rgba(231, 76, 60, 0.15);
+  color: #dde;
+}
+.callout-error .callout-icon { color: #ff5c4d; }
+.callout-error .callout-label { color: #ff8a7d; }
+.callout-warning {
+  border-color: goldenrod;
+  background: rgba(218, 165, 32, 0.12);
+}
+.callout-warning .callout-icon { color: goldenrod; }
+.callout-warning .callout-label { color: #e8c15a; }
+.callout-success {
+  border-color: #3cb043;
+  background: rgba(60, 176, 67, 0.13);
+}
+.callout-success .callout-icon { color: lime; }
+.callout-success .callout-label { color: #9be89b; }
+.callout-info {
+  border-color: var(--hhmi-blue);
+  background: rgba(2, 141, 150, 0.15);
+}
+.callout-info .callout-icon { color: #35c3cc; }
+.callout-info .callout-label { color: #7fdbe2; }
+
 /* Navbar color accents (hhmi logo palette) */
 .navbar-dark.bg-dark {
   border-bottom: 2px solid;
