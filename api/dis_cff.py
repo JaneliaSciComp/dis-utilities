@@ -3,8 +3,9 @@
     Ported from the standalone github-cff-generator (0.2.0) so the web app
     carries no dependency on a package that is not published yet. Differences
     from that tool, all deliberate:
-      - plain requests + PyYAML instead of PyGithub/pydantic/typer/rich, so the
-        image gains no new packages;
+      - plain requests + PyYAML instead of PyGithub/pydantic/typer/rich; the one
+        addition is jsonschema, which checks files against the official CFF 1.2.0
+        schema (cff_schema.json, below);
       - the DIS author roster is consulted directly (the caller passes a
         look-up function over the orcid collection) instead of over HTTP, and
         is always on - it is the point of putting this in DIS;
@@ -12,17 +13,24 @@
 
     Design rules kept from the original: the title is the repository name,
     never owner/repo or with a version; every optional field is omitted rather
-    than written empty; bots are skipped; single-word names become entities;
+    than written empty; bots and AI tools are skipped (AI tools are not authors);
+    single-word names become entities;
     emails are opt-in; the contributor table shows every judgment call.
 '''
 
 from datetime import date, datetime, timezone
+import difflib
+import functools
 import json
+import os
 import re
+import textwrap
 import time
+import unicodedata
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 import dateutil.parser
+import jsonschema
 import requests
 import yaml
 
@@ -30,8 +38,14 @@ API = "https://api.github.com"
 TIMEOUT = 15
 MESSAGE = "If you use this software, please cite it using the metadata from this file."
 NON_SPDX = {"NOASSERTION", "OTHER"}
-SPDX_SHAPE = re.compile(r"^[A-Za-z0-9.+-]+$")
 ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+# cff_schema.json is the unmodified JSON Schema of CFF 1.2.0, from
+# https://github.com/citation-file-format/citation-file-format (tag 1.2.0), which
+# is licensed CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/). It is the
+# schema that the cffconvert validator checks against.
+CFF_SCHEMA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cff_schema.json")
+MAX_PROBLEMS = 15
+ORCID_URL = re.compile(r"^https://orcid\.org/(\d{4}-\d{4}-\d{4}-\d{3}[\dX])$")
 PARENTHESIZED = re.compile(r"\s*\([^)]*\)")
 # GitHub owner and repository names: letters, digits, hyphen, underscore, dot.
 SLUG = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*)$")
@@ -43,7 +57,16 @@ JANELIA_AFFILIATION = "Janelia Research Campus, Howard Hughes Medical Institute"
 
 
 class CffError(Exception):
-    ''' A problem to show the user (bad input, GitHub refusal, invalid output) '''
+    ''' A problem to show the user (bad input, GitHub refusal, invalid output).
+        A file that fails validation can have several things wrong with it: those
+        are kept apart in problems, with the sentence that introduces them in
+        summary, so a page can list them one per line. str() is the two joined.
+    '''
+
+    def __init__(self, message, problems=None):
+        self.summary = message
+        self.problems = list(problems or [])
+        super().__init__(message + (": " + "; ".join(self.problems) if self.problems else ""))
 
 
 def parse_repo(text):
@@ -95,14 +118,21 @@ def split_name(full):
 class GitHub:
     ''' Minimal GitHub REST client: GET with optional token, rate limit aware '''
 
-    def __init__(self, token=None):
+    def __init__(self, token=None, own=True):
+        ''' Keyword arguments:
+              token: GitHub token, or None for anonymous requests
+              own: the token is the user's own (False for a server's shared one).
+                   Only the user's own token may open a private repository.
+        '''
         self.session = requests.Session()
         self.session.headers.update({"Accept": "application/vnd.github+json",
                                      "X-GitHub-Api-Version": "2022-11-28",
                                      "User-Agent": "dis-utilities-cff"})
         if token:
             self.session.headers["Authorization"] = f"Bearer {token}"
+        self.token = token
         self.authenticated = bool(token)
+        self.own = bool(token) and own
         self.remaining = None
         self.limit = None
         self.expires = None
@@ -152,9 +182,40 @@ class GitHub:
         if resp.status_code == 404:
             if optional:
                 return None
-            raise CffError("GitHub says that repository does not exist, or is private")
+            raise CffError(self.missing_message())
+        if resp.status_code == 403 and path.startswith("/repos/") \
+           and "not accessible" in why.lower():
+            # A fine-grained token that reaches the repository but lacks a permission.
+            # Of the repository requests made here, only releases need more than the
+            # Metadata permission every such token has.
+            raise CffError(f"GitHub would not let the token read {path} ({why}). A "
+                           "fine-grained token needs the Contents (read) permission on "
+                           "the repository.")
         raise CffError(f"GitHub returned {resp.status_code} for {path}"
                        + (f": {why}" if why else ""))
+
+    def missing_message(self):
+        ''' What a 404 for the repository means. GitHub answers 404, not 403, for a
+            private repository the caller may not read, so "does not exist" and
+            "private" cannot be told apart; say what would make a private one work.
+            Returns:
+              Message
+        '''
+        if self.own:
+            # "The token is valid" and "I own the repository" are both true of a token
+            # made for public repositories only, which is what GitHub offers first.
+            return ("GitHub says that repository does not exist, or it is private and your "
+                    "token cannot read it. A valid token limited to public repositories "
+                    "cannot read a private one, even one you own. A fine-grained token "
+                    "needs the repository's owner as its resource owner, that repository "
+                    "selected, and Contents (read); a classic token needs the repo scope. "
+                    "An organization may also have to approve or authorize the token.")
+        # Said whenever a shared token is in use, whatever the repository, so it gives
+        # nothing away; without it, "the server has a token" reads as "so why not?".
+        shared = ("; this server's own token is never used for private repositories"
+                  if self.authenticated else "")
+        return ("GitHub says that repository does not exist, or it is private. For a private "
+                f"repository, enter a GitHub token of your own that can read it{shared}.")
 
     def exhausted_message(self, reset, retry_after=None):
         ''' What to tell the user when the request budget is gone
@@ -263,64 +324,333 @@ class NoAliasDumper(yaml.SafeDumper):
         return True
 
 
-def problems(cff_text):
-    ''' Everything wrong with a CITATION.cff, as sentences (CFF 1.2.0 rules a
-        generated file can plausibly break; not the whole schema).
+class UniqueKeyLoader(yaml.SafeLoader):
+    ''' safe_load keeps the last of two identical keys without a word, so a file with
+        two "version:" lines reads one of them and silently ignores the other (and an
+        update would change the one that loses). Refuse them instead. '''
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _value in node.value:
+            try:
+                key = self.construct_object(key_node, deep=True)
+                hash(key)
+            except TypeError:
+                continue    # an unhashable key: the parent class reports it
+            if key in seen:
+                raise yaml.YAMLError(f"the key {key!r} appears twice "
+                                     f"(line {key_node.start_mark.line + 1})")
+            seen.add(key)
+        return super().construct_mapping(node, deep=deep)
+
+
+def _unique_items(validator, enabled, instance, _schema):
+    ''' The schema's uniqueItems, by hashing. jsonschema's own compares every pair,
+        which takes seconds for the few thousand authors of a consortium paper. '''
+    if enabled and validator.is_type(instance, "array"):
+        seen = set()
+        for item in instance:
+            key = json.dumps(item, sort_keys=True)
+            if key in seen:
+                yield jsonschema.ValidationError("has non-unique elements")
+                return
+            seen.add(key)
+
+
+@functools.lru_cache(maxsize=1)
+def schema_validator():
+    ''' The validator for the official CFF 1.2.0 schema (loaded once). The "date"
+        format is checked (so 2026-02-30 fails); "uri" is not, because that needs an
+        extra package and the schema's own patterns already cover it.
+    '''
+    with open(CFF_SCHEMA, encoding="utf-8") as stream:
+        schema = json.load(stream)
+    validator = jsonschema.validators.extend(jsonschema.Draft7Validator,
+                                             {"uniqueItems": _unique_items})
+    return validator(schema, format_checker=jsonschema.FormatChecker())
+
+
+@functools.lru_cache(maxsize=1)
+def license_ids():
+    ''' The SPDX identifiers CFF 1.2.0 accepts, as {lower case: as written} '''
+    enum = schema_validator().schema["definitions"]["license-enum"]["enum"]
+    return {ident.lower(): ident for ident in enum}
+
+
+@functools.lru_cache(maxsize=1)
+def doi_pattern():
+    ''' What CFF 1.2.0 allows in a doi field. Narrower than what registrars issue:
+        a few older DOIs hold characters such as < and > that it rejects. '''
+    return re.compile(schema_validator().schema["definitions"]["doi"]["pattern"])
+
+
+MAX_NESTING = 100
+
+
+def _too_deep(text):
+    ''' Is YAML text nested in brackets absurdly deep? PyYAML's parser slows down
+        quadratically with depth (seconds at 3,000, minutes at the 200 KB cap) and
+        then fails with a RecursionError, so refuse before parsing. A real CITATION.cff
+        is two or three levels deep. A bracket in prose only makes this stricter.
+    '''
+    depth = 0
+    for char in text:
+        if char in "[{":
+            depth += 1
+            if depth > MAX_NESTING:
+                return True
+        elif char in "]}" and depth:
+            depth -= 1
+    return False
+
+
+def _load(cff_text):
+    ''' Parse a CITATION.cff safely
         Keyword arguments:
           cff_text: YAML
         Returns:
-          List of problems, empty when valid
+          Tuple of (data, problems): the mapping and [], or None and sentences
     '''
+    if _too_deep(cff_text):
+        return None, ["The file is nested too deeply to read"]
     try:
         # Pasted files are untrusted: a handful of nested aliases ("billion
         # laughs") expands to gigabytes when loaded. A CITATION.cff has no use for
         # them, so refuse before loading rather than after.
         if any(isinstance(event, yaml.AliasEvent) for event in yaml.parse(cff_text)):
-            return ["YAML anchors and aliases (&name, *name) are not supported"]
-        data = yaml.safe_load(cff_text)
+            return None, ["YAML anchors and aliases (&name, *name) are not supported"]
+        data = yaml.load(cff_text, Loader=UniqueKeyLoader)  # a SafeLoader: no objects
     except yaml.YAMLError as err:
-        return [f"Invalid YAML: {err}"]
+        return None, [f"Invalid YAML: {err}"]
+    except ValueError as err:
+        # An unquoted date that is not a real one (date-released: 2026-02-30) reaches
+        # the loader as a date and fails there, with no YAML error to catch.
+        return None, [f"A date in the file is not a real date ({err}); dates are written "
+                      "YYYY-MM-DD"]
+    except RecursionError:
+        return None, ["The file is nested too deeply to read"]
     if not isinstance(data, dict):
-        return ["The file must be a YAML mapping"]
-    out = [f"Missing required field: {field}"
-           for field in ("cff-version", "message", "title", "authors") if field not in data]
+        return None, ["The file must be a YAML mapping"]
+    return data, []
+
+
+def _where(path):
+    ''' A path into the file as authors[0].orcid '''
+    out = ""
+    for part in path:
+        if isinstance(part, int):
+            out += f"[{part}]"
+        else:
+            out += f".{part}" if out else str(part)
+    return out
+
+
+TYPE_NAMES = {"string": "text", "array": "a list", "object": "a mapping",
+              "number": "a number", "integer": "a whole number", "boolean": "true or false"}
+URL_KEYS = ("url", "repository", "repository-code", "repository-artifact", "license-url",
+            "website")
+
+
+def _hint(key):
+    ''' What a field should look like, for the fields people most often get wrong
+        Keyword arguments:
+          key: field name
+        Returns:
+          Sentence ending ("must be ...") or None
+    '''
+    if key == "orcid":
+        return "must be an ORCID URL such as https://orcid.org/0000-0002-1825-0097"
+    if key == "doi":
+        return ("must be a bare DOI such as 10.5281/zenodo.1003150, not a link (CFF also "
+                "rejects a few characters that old DOIs hold, such as < and >)")
+    if key == "email":
+        return "must look like name@example.org"
+    if key.startswith("date-"):
+        return "must be a real date written YYYY-MM-DD"
+    if key in URL_KEYS:
+        return "must be a web address starting with http://, https://, ftp:// or sftp://"
+    return None
+
+
+def _describe(err):
+    ''' A schema error as sentences
+        Keyword arguments:
+          err: jsonschema ValidationError (a leaf, not an anyOf/oneOf)
+        Returns:
+          List of sentences
+    '''
+    path = list(err.absolute_path)
+    where = _where(path)
+    key = next((part for part in reversed(path) if isinstance(part, str)), "")
+    hint = _hint(key)
+    kind = err.validator
+    if kind == "required":
+        return [f"Missing required field: {name}" if not path
+                else f"{where}: missing required field: {name}"
+                for name in err.validator_value if name not in err.instance]
+    if kind == "additionalProperties":
+        allowed = err.schema.get("properties", {})
+        out = []
+        for name in sorted(set(err.instance) - set(allowed)):
+            close = difflib.get_close_matches(name, allowed, n=1)
+            tip = f" (did you mean '{close[0]}'?)" if close else ""
+            out.append(f"{where}: unknown field '{name}'{tip}" if path
+                       else f"Unknown field '{name}'{tip}")
+        return out
+    if key == "cff-version":
+        return [f"cff-version is {err.instance!r}; only CFF 1.2.0 is supported"]
+    if kind in ("type", "pattern", "format") and hint:
+        return [f"{where} {hint}"]
+    if kind == "type":
+        wanted = err.validator_value
+        names = [TYPE_NAMES.get(name, name) for name in
+                 (wanted if isinstance(wanted, list) else [wanted])]
+        return [f"{where} must be {' or '.join(names)}"]
+    if kind == "minLength":
+        return [f"{where} must not be empty"]
+    if kind == "minItems":
+        return [f"{where} must not be an empty list"]
+    if kind == "uniqueItems":
+        return [f"{where} must not list the same entry twice"]
+    if kind == "enum" and key == "license":
+        return [f"license {err.instance!r} is not an SPDX identifier that CFF 1.2.0 "
+                "accepts (see https://spdx.org/licenses/)"]
+    if kind == "enum":
+        options = err.validator_value
+        return [f"{where} must be one of: {', '.join(map(str, options))}" if len(options) <= 12
+                else f"{where} is not an allowed value: {err.instance!r}"]
+    if kind in ("pattern", "format"):
+        return [f"{where} is not in the expected format: {err.instance!r}"]
+    return [f"{where}: {err.message}"[:300]]
+
+
+def _leaves(err):
+    ''' The specific errors behind a schema error. An anyOf/oneOf (an author is a
+        person or an entity) reports that nothing matched; what is useful is why
+        the branch it most nearly matched did not.
+        Keyword arguments:
+          err: jsonschema ValidationError
+        Returns:
+          List of ValidationErrors with no sub-errors
+    '''
+    if not err.context:
+        return [err]
+    branches = {}
+    for sub in err.context:
+        branches.setdefault(sub.relative_schema_path[0], []).append(sub)
+    here = list(err.absolute_path)
+
+    def closeness(subs):
+        wrong_type = any(sub.validator == "type" and list(sub.absolute_path) == here
+                         for sub in subs)
+        return (len(subs), wrong_type, -max(len(sub.absolute_path) for sub in subs))
+
+    best = min(branches.values(), key=closeness)
+    return [leaf for sub in best for leaf in _leaves(sub)]
+
+
+def problems(cff_text):
+    ''' Everything wrong with a CITATION.cff, as sentences: the YAML must parse,
+        with no aliases or repeated keys, and the file must satisfy the official
+        CFF 1.2.0 schema (every field's type and form, no unknown fields), plus a
+        few things the schema lets through.
+        Keyword arguments:
+          cff_text: YAML
+        Returns:
+          List of problems, empty when valid
+    '''
+    data, out = _load(cff_text)
     if out:
         return out
-    if data["cff-version"] != "1.2.0":
-        out.append("Only CFF version 1.2.0 is supported")
+    try:
+        # What a CFF tool sees: YAML dates (date-released: 2026-12-01 unquoted)
+        # become the strings the schema expects.
+        plain = json.loads(json.dumps(data, default=str))
+        errors = sorted(schema_validator().iter_errors(plain),
+                        key=lambda err: [str(part) for part in err.absolute_path])
+        for err in errors:
+            for leaf in _leaves(err):
+                for text in _describe(leaf):
+                    if text not in out:
+                        out.append(text)
+    except (TypeError, ValueError):
+        return ["The file holds a value that cannot be checked"]
+    except RecursionError:
+        return ["The file is nested too deeply to check"]
+    # What the schema accepts but a citation cannot use
     for key in ("title", "message"):
-        if not str(data[key]).strip():
-            out.append(f"{key} must be non-empty")
-    if not isinstance(data["authors"], list) or not data["authors"]:
-        out.append("authors must be a non-empty list")
-    else:
-        for idx, auth in enumerate(data["authors"]):
+        if isinstance(plain.get(key), str) and plain[key] and not plain[key].strip():
+            out.append(f"{key} must not be blank")
+    if isinstance(plain.get("authors"), list):
+        for idx, auth in enumerate(plain["authors"]):
             if not isinstance(auth, dict):
-                out.append(f"authors[{idx}] must be a mapping")
-            elif "name" in auth:
-                if not str(auth["name"]).strip():
-                    out.append(f"authors[{idx}]: name must be non-empty")
-            elif not str(auth.get("family-names", "")).strip():
-                out.append(f"authors[{idx}]: a person needs family-names")
-    if "keywords" in data and (not isinstance(data["keywords"], list) or not data["keywords"]
-                               or len(set(data["keywords"])) != len(data["keywords"])):
-        out.append("keywords must be a non-empty list of unique values")
-    if "license" in data:
-        lic = data["license"]
-        if not isinstance(lic, str) or not SPDX_SHAPE.match(lic) or lic.upper() in NON_SPDX:
-            out.append(f"license {lic!r} is not an SPDX identifier")
-    for key in ("url", "repository-code"):
-        if key in data and not re.match(r"^https?://", str(data[key])):
-            out.append(f"{key} must be an http(s) URL")
-    if "date-released" in data and not ISO_DATE.match(str(data["date-released"])):
-        out.append("date-released must be YYYY-MM-DD")
-    if "doi" in data and not DOI_SHAPE.match(str(data["doi"])):
-        out.append("doi must look like 10.xxxx/...")
-    if "preferred-citation" in data:
-        pref = data["preferred-citation"]
-        if not isinstance(pref, dict) or not all(pref.get(key) for key in
-                                                 ("type", "title", "authors")):
-            out.append("preferred-citation needs a type, title and authors")
+                continue
+            if "name" in auth:
+                if isinstance(auth["name"], str) and auth["name"] and not auth["name"].strip():
+                    out.append(f"authors[{idx}]: name must not be blank")
+            elif not isinstance(auth.get("family-names"), str) \
+                    or not auth["family-names"].strip():
+                out.append(f"authors[{idx}]: a person needs family-names "
+                           "(an organization needs a name)")
+    if len(out) > MAX_PROBLEMS:
+        out = out[:MAX_PROBLEMS] + [f"...and {len(out) - MAX_PROBLEMS} more"]
+    return out
+
+
+def orcid_checksum_ok(orcid):
+    ''' Does an ORCID iD's last character match its other digits (ISO 7064 11,2)?
+        Keyword arguments:
+          orcid: iD as 0000-0002-1825-0097
+        Returns:
+          True when the check digit is right
+    '''
+    digits = orcid.replace("-", "")
+    total = 0
+    for char in digits[:-1]:
+        total = (total + int(char)) * 2
+    check = (12 - total % 11) % 11
+    return digits[-1] == ("X" if check == 10 else str(check))
+
+
+def _orcids(node, path=()):
+    ''' Every ORCID value in a loaded file, however deep (authors, contact,
+        preferred-citation, references) '''
+    if isinstance(node, dict):
+        for key, val in node.items():
+            if key == "orcid" and isinstance(val, str):
+                yield path + (key,), val
+            else:
+                yield from _orcids(val, path + (key,))
+    elif isinstance(node, list):
+        for idx, val in enumerate(node):
+            yield from _orcids(val, path + (idx,))
+
+
+def content_warnings(cff_text):
+    ''' Things in a CITATION.cff that are probably wrong but that the schema allows,
+        so they are for the user to look at rather than a reason to refuse the file.
+        A mistyped ORCID still has the right shape; only its check digit gives it
+        away.
+        Keyword arguments:
+          cff_text: YAML
+        Returns:
+          List of sentences, empty when nothing looks off (or the file does not parse)
+    '''
+    data, errors = _load(cff_text)
+    if errors:
+        return []
+    out = []
+    try:
+        for path, val in _orcids(data):
+            found = ORCID_URL.match(val)
+            if found and not orcid_checksum_ok(found.group(1)):
+                out.append(f"{_where(path)}: the ORCID iD {found.group(1)} fails its check "
+                           "digit, which usually means a typo")
+            elif not found and re.search(r"orcid\.org/\d{4}-\d{4}-\d{4}-\d{3}[\dX]", val):
+                out.append(f"{_where(path)}: '{val}' is not a plain ORCID URL "
+                           "(https://orcid.org/ followed by the iD and nothing else)")
+    except RecursionError:
+        pass    # problems() reports a file this deep
     return out
 
 
@@ -347,21 +677,61 @@ def expiry_info(raw):
         return {"date": str(raw), "days": None}
 
 
-def token_status(token):
-    ''' Whether a token works, when it expires and what is left of its allowance.
+def repo_access(gh, repo_text):
+    ''' Whether a token can read a repository well enough to build its file. A
+        token GitHub accepts may still be limited to public repositories, or to
+        other repositories, so "valid" says nothing about this one.
+        Costs one request, two for a private repository.
+        Keyword arguments:
+          gh: GitHub client holding the token
+          repo_text: URL or owner/repo, as typed
+        Returns:
+          None when repo_text is not a repository (the form says so itself), else
+          {"name": "owner/repo", "readable": bool, "private": bool, "note": why not}.
+          Not readable with no note means GitHub would not show the repository:
+          it does not exist, or it is private and outside the token's access.
+    '''
+    try:
+        owner, name = parse_repo(repo_text)
+    except CffError:
+        return None
+    found = {"name": f"{owner}/{name}", "readable": False, "private": False, "note": ""}
+    try:
+        repo = gh.get(f"/repos/{owner}/{name}", optional=True)
+        if repo is None:
+            return found
+        found["private"] = bool(repo.get("private"))
+        if found["private"]:
+            # Seeing a private repository takes only the Metadata permission. Building
+            # from it also reads its releases and files, which take Contents: ask for
+            # what the build will ask for, so "can read" means the build can.
+            gh.get(f"/repos/{owner}/{name}/releases/latest", optional=True)
+        found["readable"] = True
+    except CffError as err:
+        found["note"] = str(err)
+    return found
+
+
+def token_status(token, repo=None):
+    ''' Whether GitHub accepts a token, when it expires, what is left of its
+        allowance and, given a repository, whether the token can read it.
         /rate_limit does not count against the limit.
         Keyword arguments:
           token: GitHub token
+          repo: URL or owner/repo to try the token on (optional)
         Returns:
-          {"valid": True, "expires": expiry_info or None, "remaining": n, "limit": n}
+          {"valid": True, "expires": expiry_info or None, "remaining": n, "limit": n,
+           "repo": repo_access result or None}
         Raises:
           CffError: the token is malformed, rejected, or GitHub is unreachable
     '''
     gh = GitHub(valid_token(token))
     data = gh.get("/rate_limit")
     core = (data.get("resources") or {}).get("core") or {}
+    # Only ever as the caller's own token: without one there is nothing to check.
+    access = repo_access(gh, repo) if gh.authenticated and (repo or "").strip() else None
     return {"valid": True, "expires": expiry_info(gh.expires),
-            "remaining": core.get("remaining"), "limit": core.get("limit")}
+            "remaining": core.get("remaining"), "limit": core.get("limit"), "repo": access}
 
 
 def valid_token(token):
@@ -613,6 +983,57 @@ def software_doi_warnings(info):
     return out
 
 
+ZENODO = "https://zenodo.org"
+ZENODO_BADGE_DOI = re.compile(r"/badge/DOI/(10\.5281/zenodo\.(\d+))\.svg")
+
+
+def zenodo_doi(repo_id):
+    ''' The DOI Zenodo holds for a GitHub repository it archives (its GitHub
+        integration makes a record for each release). Zenodo keys those records
+        by the repository's numeric id, which survives a rename and has no
+        look-alikes: its badge address for that id redirects to the latest
+        version's DOI, and that record names the DOI covering every version.
+        Two requests to zenodo.org, none to GitHub. A lookup that fails for any
+        reason finds nothing: the DOI is a convenience, never a reason to stop.
+        Keyword arguments:
+          repo_id: GitHub's numeric repository id
+        Returns:
+          None, or {"doi": the DOI to cite, "all_versions": whether it covers
+          every version, "latest": the latest version's DOI, "version": its tag}
+    '''
+    try:
+        number = int(repo_id)
+    except (TypeError, ValueError):
+        return None
+    headers = {"User-Agent": "dis-utilities-cff"}
+    try:
+        # The address every README badge uses; it has moved once and redirects, so
+        # follow a few hops by hand until one of them names a DOI.
+        url, match = f"{ZENODO}/badge/{number}.svg", None
+        for _ in range(4):
+            resp = requests.get(url, timeout=TIMEOUT, headers=headers, allow_redirects=False)
+            target = resp.headers.get("Location") or ""
+            match = ZENODO_BADGE_DOI.search(target)
+            if match or resp.status_code not in (301, 302, 303, 307, 308) or not target:
+                break
+            url = target if target.startswith("http") else ZENODO + target
+            if not url.startswith(ZENODO + "/"):
+                break
+        if not match:
+            return None
+        latest = match.group(1)
+        found = {"doi": latest, "all_versions": False, "latest": latest, "version": ""}
+        code, body = _get_json(f"{ZENODO}/api/records/{match.group(2)}")
+        if code == 200 and isinstance(body, dict):
+            concept = str(body.get("conceptdoi") or "").lower()
+            if ZENODO_DOI.match(concept):
+                found.update(doi=concept, all_versions=True)
+            found["version"] = str((body.get("metadata") or {}).get("version") or "")[:60]
+        return found
+    except (requests.RequestException, AttributeError, TypeError, ValueError):
+        return None
+
+
 ROSTER_LOOKUP_LIMIT = 50
 
 
@@ -641,9 +1062,14 @@ def preferred_citation(info, roster=None):
                 found = {}
             if found.get("orcid"):
                 auth["orcid"] = found["orcid"]
-        authors.append(auth)
-    out = {"type": rec["cff_type"], "title": rec["title"], "authors": authors,
-           "doi": info["doi"]}
+        if auth not in authors:     # CFF refuses two identical entries
+            authors.append(auth)
+    out = {"type": rec["cff_type"], "title": rec["title"], "authors": authors}
+    if doi_pattern().match(info["doi"]):
+        out["doi"] = info["doi"]
+    else:
+        # A doi field cannot hold every DOI (see doi_pattern); a link can.
+        out["url"] = "https://doi.org/" + quote(info["doi"], safe="/:;()-._~")
     try:
         out["year"] = int(rec["year"])
     except (KeyError, TypeError, ValueError):
@@ -686,100 +1112,104 @@ MAX_CFF_BYTES = 200_000
 STATE_KEYS = ("repo", "owner", "name", "html_url", "people", "bots", "warnings")
 UPDATABLE = ("version", "date-released", "doi")
 
+# AI coding tools are not authors: they cannot take responsibility for the work,
+# so the usual guidance is to credit them in the acknowledgements, not the author
+# list. Several commit as ordinary GitHub *user* accounts (claude, cursoragent and
+# codex are type "User"), which the bot filter alone does not catch. Logins are
+# compared lower case with any "[bot]" suffix removed. Profile names are matched
+# whole, and only names no person would plausibly use.
+AI_LOGINS = frozenset(("claude", "codex", "copilot", "copilot-swe-agent", "cursoragent",
+                       "devin-ai-integration", "gemini-code-assist", "github-copilot",
+                       "google-labs-jules", "chatgpt-codex-connector"))
+AI_NAMES = frozenset(("chatgpt", "claude code", "codex", "copilot", "cursor agent",
+                      "gemini code assist", "github copilot", "openai codex"))
 
-def existing_cff(owner, name):
+
+def is_ai_tool(login="", name=""):
+    ''' Is this contributor an AI tool rather than a person?
+        Keyword arguments:
+          login: GitHub login (a "[bot]" suffix is ignored)
+          name: profile or typed name
+        Returns:
+          True for a known AI tool
+    '''
+    base = (login or "").lower()
+    if base.endswith("[bot]"):
+        base = base[:-5]
+    return base in AI_LOGINS or " ".join((name or "").lower().split()) in AI_NAMES
+
+
+def existing_cff(owner, name, token=None):
     ''' The repository's current CITATION.cff text, or None.
-        raw.githubusercontent.com is not the API, so this costs none of the
-        request allowance.
+        raw.githubusercontent.com is not the API, so the first try costs none of
+        the request allowance; but it is anonymous, so it cannot see a private
+        repository. Given a token, a file it did not find is asked for once more
+        through the API as that token (one request). The token goes to
+        api.github.com only.
         Keyword arguments:
           owner: repository owner
           name: repository name
+          token: a GitHub token that may read the repository (already validated;
+                 see valid_token), or None
         Returns:
           File text, or None (absent, too large, or unreachable)
+        Raises:
+          CffError: GitHub refused the token itself
     '''
+    asked_as_token = False
     try:
         resp = requests.get(f"{RAW}/{owner}/{name}/HEAD/CITATION.cff", timeout=TIMEOUT,
                             headers={"User-Agent": "dis-utilities-cff"})
+        if resp.status_code != 200 and token:
+            asked_as_token = True
+            resp = requests.get(f"{API}/repos/{owner}/{name}/contents/CITATION.cff",
+                                timeout=TIMEOUT,
+                                headers={"Accept": "application/vnd.github.raw+json",
+                                         "X-GitHub-Api-Version": "2022-11-28",
+                                         "User-Agent": "dis-utilities-cff",
+                                         "Authorization": f"Bearer {token}"})
     except requests.RequestException:
         return None
+    if asked_as_token:
+        # "No file" would be the wrong thing to say about a token GitHub refused.
+        if resp.status_code == 401:
+            raise CffError("GitHub rejected the token (expired, revoked or mistyped)")
+        if resp.status_code == 403 and "not accessible" in resp.text.lower():
+            raise CffError("GitHub would not let the token read the repository's files. A "
+                           "fine-grained token needs the Contents (read) permission on the "
+                           "repository.")
     if resp.status_code != 200 or len(resp.content) > MAX_CFF_BYTES:
         return None
     return resp.text
 
 
-def gather(repo_text, roster=None, token=None, version=None, released=None,
-           affiliation=None, include_emails=False, max_contributors=30,
-           doi=None, cite_doi=None, find_doi=None, guess_datacite=None):
-    ''' Read everything the file needs from GitHub, the DIS roster and the DOI
-        registrars, once. build() then makes the file from this plus the user's
-        choices without touching the network, so a run costs one pass of GitHub
-        requests, not two. The result is plain JSON-able data.
+def _people(gh, listed, roster=None, affiliation=None, include_emails=False):
+    ''' The contributors GitHub lists for a repository, as the people a file could
+        name: display name, ORCID and affiliation from each profile and the DIS
+        roster. Bots and AI tools are set aside. Two requests per person.
         Keyword arguments:
-          repo_text: URL or owner/repo
+          gh: GitHub client
+          listed: the repository's contributors payload
           roster: function(name, login) -> {orcid, affiliation, note, failed} or None
-          token: GitHub token (optional; raises the rate limit)
-          version: version to write instead of the latest release's tag
-          released: release date string (YYYY-MM-DD) instead of the release's
           affiliation: affiliation for every person
-          include_emails: put public profile emails in the file
-          max_contributors: most contributors to consider
-          doi: the software's own DOI; checked, and written even if not registered yet
-          cite_doi: a paper to cite with the software (preferred-citation)
-          find_doi: function(doi) -> record or None over the DIS dois collection
-          guess_datacite: function(doi) -> bool, fallback registrar guess
+          include_emails: keep public profile emails
         Returns:
-          State dict (see STATE_KEYS)
+          (people, bots, number of people the roster could not be consulted for)
     '''
-    owner, name = parse_repo(repo_text)
-    release_date = parse_release_date(released)
-    doi, cite_doi = normalize_doi(doi), normalize_doi(cite_doi)
-    max_contributors = max(1, min(int(max_contributors), 100))
-    gh = GitHub(valid_token(token))
-    base = f"/repos/{owner}/{name}"
-    gh.require(4, "Reading the repository")
-    repo = gh.get(base)
-    release = gh.get(f"{base}/releases/latest", optional=True)
-    topics = (gh.get(f"{base}/topics", optional=True) or {}).get("names") or []
-    listed = gh.get(f"{base}/contributors", params={"per_page": max_contributors},
-                    optional=True) or []
-    # Two requests per person (profile and linked accounts).
-    gh.require(2 * len(listed), f"Reading {len(listed)} contributor profiles")
-    people, bots, warnings, failures = [], [], [], 0
-    # DOI checks and the existing-file check make no GitHub API requests.
-    cited = None
-    if doi:
-        warnings.extend(software_doi_warnings(check_doi(doi, find_doi, guess_datacite)))
-    if cite_doi:
-        cinfo = check_doi(cite_doi, find_doi, guess_datacite)
-        cited = preferred_citation(cinfo, roster)
-        if cinfo["status"] == "not_found":
-            warnings.append(f"The cited DOI {cite_doi} is not registered, so no "
-                            "preferred-citation was written.")
-        elif cited is None:
-            warnings.append(f"The cited DOI {cite_doi} could not be read "
-                            f"({cinfo['note'] or 'no usable title and authors'}), so no "
-                            "preferred-citation was written.")
-        if cited and len(cinfo["record"]["authors"]) > ROSTER_LOOKUP_LIMIT:
-            warnings.append(f"The cited paper has {len(cinfo['record']['authors']):,} authors; "
-                            f"DIS ORCID look-ups were limited to the first {ROSTER_LOOKUP_LIMIT}.")
-        # The gathered data travels through a form field, which the web server
-        # caps (about 500 KB, counted after URL-encoding, which roughly triples
-        # JSON); a consortium paper could exceed it on its own.
-        if cited and len(json.dumps(cited)) > 120_000:
-            cited = None
-            warnings.append(f"The cited DOI {cite_doi} lists too many authors to carry through "
-                            "this form, so no preferred-citation was written.")
-    if existing_cff(owner, name) is not None:
-        warnings.append("This repository already has a CITATION.cff. Building a new one "
-                        "replaces any hand edits in it; to change only the version, date "
-                        "and DOI, use Update instead.")
-    for user in listed[:max_contributors]:
+    people, bots, failures = [], [], 0
+    for user in listed:
         contributions = int(user.get("contributions") or 0)
+        if is_ai_tool(user["login"]):
+            bots.append({"login": user["login"], "contributions": contributions, "ai": True})
+            continue
         if user.get("type") == "Bot" or user["login"].endswith("[bot]"):
             bots.append({"login": user["login"], "contributions": contributions})
             continue
         profile = gh.get(f"/users/{user['login']}", optional=True) or {}
         display = clean_name(profile.get("name") or "")
+        if is_ai_tool(name=display):
+            bots.append({"login": user["login"], "contributions": contributions, "ai": True})
+            continue
         orcid = orcid_from_accounts(gh.get(f"/users/{user['login']}/social_accounts",
                                            optional=True))
         notes = ["ORCID from GitHub profile"] if orcid else []
@@ -807,20 +1237,137 @@ def gather(repo_text, roster=None, token=None, version=None, released=None,
                        "alumni": bool(found and found.get("alumni")), "orcid": orcid or "",
                        "affiliation": where or "", "note": "; ".join(notes),
                        "email": (profile.get("email") or "") if include_emails else ""})
+    return people, bots, failures
+
+
+def gather(repo_text, roster=None, token=None, version=None, released=None,
+           affiliation=None, include_emails=False, max_contributors=30,
+           doi=None, cite_doi=None, find_doi=None, guess_datacite=None, own_token=True):
+    ''' Read everything the file needs from GitHub, the DIS roster and the DOI
+        registrars, once. build() then makes the file from this plus the user's
+        choices without touching the network, so a run costs one pass of GitHub
+        requests, not two. The result is plain JSON-able data.
+        Keyword arguments:
+          repo_text: URL or owner/repo
+          roster: function(name, login) -> {orcid, affiliation, note, failed} or None
+          token: GitHub token (optional; raises the rate limit, and is what lets a
+                 private repository be read)
+          version: version to write instead of the latest release's tag
+          released: release date string (YYYY-MM-DD) instead of the release's
+          affiliation: affiliation for every person
+          include_emails: put public profile emails in the file
+          max_contributors: most contributors to consider
+          doi: the software's own DOI; checked, and written even if not registered yet
+          cite_doi: a paper to cite with the software (preferred-citation)
+          find_doi: function(doi) -> record or None over the DIS dois collection
+          guess_datacite: function(doi) -> bool, fallback registrar guess
+          own_token: the token is the person's own. A server that falls back to a
+                     shared token of its own passes False for it: a shared token
+                     must not show a private repository to someone who could not
+                     open it themselves.
+        Returns:
+          State dict (see STATE_KEYS)
+    '''
+    owner, name = parse_repo(repo_text)
+    release_date = parse_release_date(released)
+    doi, cite_doi = normalize_doi(doi), normalize_doi(cite_doi)
+    if doi and not doi_pattern().match(doi):
+        raise CffError(f"'{doi}' holds characters that CFF 1.2.0 does not allow in a doi "
+                       "field, so it cannot be written to the file")
+    max_contributors = max(1, min(int(max_contributors), 100))
+    gh = GitHub(valid_token(token), own=own_token)
+    base = f"/repos/{owner}/{name}"
+    gh.require(4, "Reading the repository")
+    repo = gh.get(base)
+    private = bool(repo.get("private"))
+    if private and not gh.own:
+        # A shared token can see it, but this person has not shown that they can.
+        # The words are those of a repository GitHub would not show at all, so
+        # the answer does not confirm that a private repository exists.
+        raise CffError(gh.missing_message())
+    release = gh.get(f"{base}/releases/latest", optional=True)
+    topics = (gh.get(f"{base}/topics", optional=True) or {}).get("names") or []
+    listed = gh.get(f"{base}/contributors", params={"per_page": max_contributors},
+                    optional=True) or []
+    # Two requests per person (profile and linked accounts).
+    gh.require(2 * len(listed), f"Reading {len(listed)} contributor profiles")
+    warnings = []
+    # DOI checks make no GitHub API requests; the existing-file check makes one, and
+    # only for a private repository.
+    cited = None
+    found_doi = None
+    if doi:
+        warnings.extend(software_doi_warnings(check_doi(doi, find_doi, guess_datacite)))
+    elif not private:
+        # No DOI was given: see whether Zenodo archives this repository. Never for a
+        # private one, which Zenodo cannot archive and has no business hearing about.
+        found_doi = zenodo_doi(repo.get("id"))
+    if cite_doi:
+        cinfo = check_doi(cite_doi, find_doi, guess_datacite)
+        cited = preferred_citation(cinfo, roster)
+        if cinfo["status"] == "not_found":
+            warnings.append(f"The cited DOI {cite_doi} is not registered, so no "
+                            "preferred-citation was written.")
+        elif cited is None:
+            warnings.append(f"The cited DOI {cite_doi} could not be read "
+                            f"({cinfo['note'] or 'no usable title and authors'}), so no "
+                            "preferred-citation was written.")
+        if cited and "doi" not in cited:
+            warnings.append(f"The cited DOI {cite_doi} holds characters that CFF 1.2.0 does "
+                            "not allow in a doi field, so it is written as a doi.org link "
+                            "(url) instead.")
+        if cited and len(cited["authors"]) < len(cinfo["record"]["authors"]):
+            warnings.append("The cited paper lists some authors more than once with "
+                            "identical details, and CFF does not allow identical entries, "
+                            "so each appears once.")
+        if cited and len(cinfo["record"]["authors"]) > ROSTER_LOOKUP_LIMIT:
+            warnings.append(f"The cited paper has {len(cinfo['record']['authors']):,} authors; "
+                            f"DIS ORCID look-ups were limited to the first {ROSTER_LOOKUP_LIMIT}.")
+        # The gathered data travels through a form field, which the web server
+        # caps (about 500 KB, counted after URL-encoding, which roughly triples
+        # JSON); a consortium paper could exceed it on its own.
+        if cited and len(json.dumps(cited)) > 120_000:
+            cited = None
+            warnings.append(f"The cited DOI {cite_doi} lists too many authors to carry through "
+                            "this form, so no preferred-citation was written.")
+    if private:
+        warnings.append("This repository is private, so the repository-code link in the "
+                        "file opens only for people who can already see the repository.")
+    # Only a private repository needs the token (always the person's own by now) to
+    # be read; for a public one the file is fetched without spending a request.
+    has_cff = existing_cff(owner, name, gh.token if private else None) is not None
+    if has_cff:
+        warnings.append("This repository already has a CITATION.cff. The file built here is "
+                        "new, not an edit of that one, so committing it would replace the "
+                        "existing file, including its comments and any hand edits. To keep "
+                        "the existing file, use the Update section of the CITATION.cff "
+                        "builder page: it can load the file from GitHub, set a new version, "
+                        "date and DOI, and check your own edits.")
+    people, bots, failures = _people(gh, listed[:max_contributors], roster, affiliation,
+                                     include_emails)
     if failures:
         warnings.append(f"The DIS roster could not be consulted for {failures} "
                         "contributor(s); their ORCID and affiliation come from GitHub only.")
-    spdx = (repo.get("license") or {}).get("spdx_id")
+    spdx = (repo.get("license") or {}).get("spdx_id") or ""
+    known = license_ids().get(spdx.lower(), "")
+    if spdx and spdx.upper() not in NON_SPDX and not known:
+        warnings.append(f"GitHub reports this repository's license as {spdx}, which CFF "
+                        "1.2.0 does not list, so no license was written. Enter one if you "
+                        "want it in the file.")
     return {"v": 1, "repo": f"{owner}/{name}", "owner": owner, "name": repo["name"],
             "description": repo.get("description") or "", "html_url": repo["html_url"],
             "homepage": (repo.get("homepage") or "").strip(),
-            "license": spdx if spdx and spdx.upper() not in NON_SPDX else "",
+            "license": known,
             "topics": topics,
             "version": str(version or (release or {}).get("tag_name") or ""),
             "date": release_date.isoformat() if release_date
                     else ((release or {}).get("published_at") or "")[:10],
-            "doi": doi or "", "cited": cited, "people": people, "bots": bots,
-            "warnings": warnings, "remaining": gh.remaining, "limit": gh.limit,
+            "doi": doi or "", "found_doi": found_doi, "cited": cited, "people": people,
+            "bots": bots, "warnings": warnings,
+            # For the link that opens the file on GitHub: where it goes, and whether
+            # one is already there (GitHub fills in the text of a new file only).
+            "branch": str(repo.get("default_branch") or ""), "has_cff": has_cff,
+            "remaining": gh.remaining, "limit": gh.limit,
             "authenticated": gh.authenticated, "expires": expiry_info(gh.expires)}
 
 
@@ -873,6 +1420,9 @@ def parse_extra_authors(text):
         aff = parts[2] if len(parts) > 2 else ""
         if not name:
             raise CffError(f"An added author needs a name: '{line}'")
+        if is_ai_tool(name=name):
+            raise CffError(f"'{name}' is an AI tool, and AI tools are not listed as authors; "
+                           "credit it in the acknowledgements instead")
         if raw_orcid and not orcid_url(raw_orcid):
             raise CffError(f"'{raw_orcid}' is not an ORCID iD (0000-0000-0000-0000)")
         given, family = split_name(name)
@@ -909,6 +1459,12 @@ def _row(login, name, contributions, became, orcid="", affiliation="", note=""):
             "became": became, "orcid": orcid, "affiliation": affiliation, "note": note}
 
 
+def _skipped(bot):
+    ''' The table line for a contributor that is never an author (a bot or an AI tool) '''
+    return _row(bot["login"], "", bot.get("contributions", 0),
+                "skipped (AI tool)" if bot.get("ai") else "skipped (bot)")
+
+
 def build(state, choice=None):  # pylint: disable=too-many-locals,too-many-branches
     ''' Make the CITATION.cff from gather()'s state and the user's choices.
         No network access.
@@ -918,7 +1474,8 @@ def build(state, choice=None):  # pylint: disable=too-many-locals,too-many-branc
                   affiliation ({login: janelia|none}, required for alumni),
                   names ({login: name}), orcids ({login: iD or URL; blank removes}),
                   order ({login: position}), extra (text, see parse_extra_authors),
-                  license (SPDX id; blank omits), keywords (text; blank omits)
+                  license (SPDX id; blank omits), keywords (text; blank omits),
+                  found_doi (False declines the DOI Zenodo was found to hold)
         Returns:
           dict: cff, table, warnings, repo, plus the budget fields from the state
     '''
@@ -976,8 +1533,7 @@ def build(state, choice=None):  # pylint: disable=too-many-locals,too-many-branc
                           extra.get("orcid", ""), extra.get("affiliation", ""),
                           "added by you"))
     table.extend(rows_out)
-    table.extend(_row(bot["login"], "", bot.get("contributions", 0), "skipped (bot)")
-                 for bot in state["bots"])
+    table.extend(_skipped(bot) for bot in state["bots"])
     warnings = list(state["warnings"])
     if state["people"] and not authors:
         raise CffError("Every contributor was unchecked; at least one author is required")
@@ -985,12 +1541,28 @@ def build(state, choice=None):  # pylint: disable=too-many-locals,too-many-branc
         authors = [{"name": state["owner"]}]
         warnings.append(f"No contributors were found, so the owner ({state['owner']}) "
                         "is the only author.")
+    unique = []
+    for auth in authors:
+        if auth not in unique:
+            unique.append(auth)
+        else:   # CFF refuses two identical entries; two accounts of one person do this
+            label = auth.get("name") or f"{auth.get('given-names', '')} " \
+                                        f"{auth.get('family-names', '')}".strip()
+            warnings.append(f"{label} is listed twice with identical details (perhaps two "
+                            "GitHub accounts), and CFF does not allow identical entries, so "
+                            "it appears once.")
+    authors = unique
     lic = state.get("license") or ""
     if "license" in choice:
         lic = (choice["license"] or "").strip()
-    if lic and (not SPDX_SHAPE.match(lic) or lic.upper() in NON_SPDX):
-        raise CffError(f"'{lic}' is not an SPDX license identifier (for example "
-                       "BSD-3-Clause or Apache-2.0)")
+    if lic:
+        # Only the identifiers CFF 1.2.0 lists, written as it writes them (so
+        # "apache-2.0" becomes "Apache-2.0")
+        if lic.lower() not in license_ids():
+            raise CffError(f"'{lic}' is not an SPDX license identifier that CFF 1.2.0 "
+                           "accepts (for example BSD-3-Clause or Apache-2.0; see "
+                           "https://spdx.org/licenses/)")
+        lic = license_ids()[lic.lower()]
     topics = parse_keywords(choice["keywords"]) if "keywords" in choice \
         else (state.get("topics") or [])
     data = {"cff-version": "1.2.0", "message": MESSAGE, "title": state["name"],
@@ -1001,9 +1573,14 @@ def build(state, choice=None):  # pylint: disable=too-many-locals,too-many-branc
         data["version"] = str(state["version"])
     if state.get("date"):
         data["date-released"] = state["date"]
+    found = state.get("found_doi")
     if state.get("doi"):
         data["doi"] = state["doi"]
-    if str(state.get("homepage") or "").startswith(("http://", "https://")):
+    elif choice.get("found_doi", True) and isinstance(found, dict) \
+            and ZENODO_DOI.match(str(found.get("doi") or "")):
+        # No DOI was typed, Zenodo has one for this repository, and it was not declined
+        data["doi"] = found["doi"]
+    if re.match(r"^https?://\S", str(state.get("homepage") or "")):
         data["url"] = state["homepage"]
     data["repository-code"] = state["html_url"]
     if lic:
@@ -1016,8 +1593,10 @@ def build(state, choice=None):  # pylint: disable=too-many-locals,too-many-branc
                     allow_unicode=True, width=80)
     found_problems = problems(cff)
     if found_problems:
-        raise CffError("The generated file is not valid: " + "; ".join(found_problems))
+        raise CffError("The generated file is not valid", found_problems)
+    warnings.extend(content_warnings(cff))
     return {"cff": cff, "table": table, "warnings": warnings, "repo": state["repo"],
+            "branch": state.get("branch"), "has_cff": state.get("has_cff"),
             "remaining": state.get("remaining"), "limit": state.get("limit"),
             "authenticated": state.get("authenticated"), "expires": state.get("expires"),
             "whose": state.get("whose")}
@@ -1025,7 +1604,7 @@ def build(state, choice=None):  # pylint: disable=too-many-locals,too-many-branc
 
 def generate(repo_text, roster=None, token=None, version=None, released=None,
              affiliation=None, include_emails=False, max_contributors=30, selection=None,
-             doi=None, cite_doi=None, find_doi=None, guess_datacite=None):
+             doi=None, cite_doi=None, find_doi=None, guess_datacite=None, own_token=True):
     ''' gather() and, when a selection is given, build() in one call
         Keyword arguments:
           selection: None to only gather (returns {people, state, ...} for the user to
@@ -1035,14 +1614,13 @@ def generate(repo_text, roster=None, token=None, version=None, released=None,
           dict: the file (build), or the people and state to choose from (gather)
     '''
     state = gather(repo_text, roster, token, version, released, affiliation, include_emails,
-                   max_contributors, doi, cite_doi, find_doi, guess_datacite)
+                   max_contributors, doi, cite_doi, find_doi, guess_datacite, own_token)
     if selection is not None:
         return build(state, selection)
     return {"people": state["people"], "state": state, "warnings": state["warnings"],
             "repo": state["repo"], "remaining": state["remaining"], "limit": state["limit"],
             "authenticated": state["authenticated"], "expires": state["expires"],
-            "table": [_row(bot["login"], "", bot["contributions"], "skipped (bot)")
-                      for bot in state["bots"]]}
+            "table": [_skipped(bot) for bot in state["bots"]]}
 
 
 def _scalar(key, value):
@@ -1085,7 +1663,10 @@ def update_fields(content, changes):
 
 def update_text(content, version=None, released=None, today=False, doi=None,
                 find_doi=None, guess_datacite=None):
-    ''' Change the release fields of an existing CITATION.cff and validate it
+    ''' Change the release fields of an existing CITATION.cff and validate it.
+        The text is whatever is in the box, hand edits included. Given no version,
+        date or DOI there is nothing to set, and the text is only validated and
+        returned as it is (with a closing newline), so it can still be copied.
         Keyword arguments:
           content: the file text
           version: new version, or blank to leave it
@@ -1094,7 +1675,7 @@ def update_text(content, version=None, released=None, today=False, doi=None,
           doi: the (concept) DOI to record, or blank
           find_doi, guess_datacite: as for check_doi
         Returns:
-          dict: cff (new text), changes, warnings
+          dict: cff (new text), changes (empty when nothing was set), warnings
     '''
     if not (content or "").strip():
         raise CffError("There is no CITATION.cff text to update")
@@ -1111,14 +1692,169 @@ def update_text(content, version=None, released=None, today=False, doi=None,
     if doi:
         changes["doi"] = doi
     if not changes:
-        raise CffError("Nothing to update: give a version, a date and/or a DOI")
+        # Nothing to set, but the box may have been edited by hand: check that text
+        # and hand it back unchanged rather than refuse it.
+        found = problems(content)
+        if found:
+            raise CffError("This CITATION.cff is not valid", found)
+        return {"cff": content if content.endswith("\n") else content + "\n",
+                "changes": {}, "warnings": content_warnings(content)}
     after = update_fields(content, changes)
     found = problems(after)
     if found:
-        raise CffError("The updated file would not be valid, so nothing was changed: "
-                       + "; ".join(found))
-    warnings = software_doi_warnings(check_doi(doi, find_doi, guess_datacite)) if doi else []
+        raise CffError("The updated file would not be valid, so nothing was changed", found)
+    warnings = content_warnings(after)
+    if doi:
+        warnings += software_doi_warnings(check_doi(doi, find_doi, guess_datacite))
     return {"cff": after, "changes": changes, "warnings": warnings}
+
+
+def _fold(text):
+    ''' A name as words for comparing: lower case, accents and punctuation dropped
+        Keyword arguments:
+          text: a name, or part of one
+        Returns:
+          List of words
+    '''
+    text = unicodedata.normalize("NFKD", str(text or ""))
+    text = "".join(char for char in text if not unicodedata.combining(char))
+    return re.sub(r"[^a-z0-9]+", " ", text.casefold()).split()
+
+
+def _same_person(given, family, other_given, other_family):
+    ''' Whether two names are one person's: the same last word of the family name,
+        and first given names that are equal, or one an initial or a short form of
+        the other (R. / Rob / Robert). Within one repository's contributors that is
+        enough; it is not a general test of identity.
+        Keyword arguments:
+          given, family: one name
+          other_given, other_family: the other
+        Returns:
+          True or False
+    '''
+    fam, other_fam = _fold(family), _fold(other_family)
+    giv, other_giv = _fold(given), _fold(other_given)
+    if not (fam and other_fam and giv and other_giv) or fam[-1] != other_fam[-1]:
+        return False
+    short, long_ = sorted((giv[0], other_giv[0]), key=len)
+    return long_.startswith(short) and (len(short) == 1 or len(short) >= 3
+                                        or short == long_)
+
+
+def _in_file(person, authors):
+    ''' Whether a contributor is already among a file's authors: by ORCID iD, by
+        GitHub login (an alias, or an entity's name, which is what an account with
+        no name becomes when a file is built), or by name.
+        Keyword arguments:
+          person: one of _people()'s people
+          authors: the file's authors list
+        Returns:
+          True or False
+    '''
+    login = person["login"].casefold()
+    orcid = orcid_url(str(person.get("orcid") or ""))
+    whole = _fold(person.get("name"))
+    given, family = split_name(person.get("name") or "")
+    for auth in authors:
+        if orcid and orcid_url(str(auth.get("orcid") or "")) == orcid:
+            return True
+        if any(str(auth.get(key) or "").casefold() == login for key in ("alias", "name")):
+            return True
+        if not whole:
+            continue
+        if "family-names" not in auth:
+            if whole == _fold(auth.get("name")):
+                return True
+            continue
+        written = " ".join(str(auth.get(key) or "") for key in
+                           ("given-names", "name-particle", "family-names", "name-suffix"))
+        if whole == _fold(written) or _same_person(given, family, auth.get("given-names"),
+                                                    auth.get("family-names")):
+            return True
+    return False
+
+
+def _author_indent(cff_text):
+    ''' How far the items of a file's top-level authors list are indented, so that
+        entries offered for pasting line up with the ones already there.
+        Keyword arguments:
+          cff_text: the file
+        Returns:
+          Number of spaces (0 when the list cannot be found)
+    '''
+    match = re.search(r"^authors:[ \t]*(?:#[^\n]*)?\n(?:[ \t]*(?:#[^\n]*)?\n)*([ \t]*)- ",
+                      cff_text, re.M)
+    return len(match.group(1).expandtabs(2)) if match else 0
+
+
+def new_contributors(repo_text, cff_text, roster=None, token=None, max_contributors=30,
+                     own_token=True):
+    ''' The contributors GitHub lists for a repository who are not among a
+        CITATION.cff's authors. Updating a file for a release changes its version
+        and date, never its people, so someone who joined since the file was
+        written is easily left out. Whether they are an author is the user's
+        call; this only says who is not there, with an entry ready to paste.
+        Costs two requests, and two more per contributor.
+        Keyword arguments:
+          repo_text: URL or owner/repo
+          cff_text: the file to compare with
+          roster: function(name, login) -> {orcid, affiliation, note, failed} or None
+          token: GitHub token (optional)
+          max_contributors: most contributors to consider
+          own_token: as for gather()
+        Returns:
+          dict: repo, new (list of {login, name, contributions, note, entry}),
+                considered, capped, bots, snippet (YAML of the new entries, indented
+                like the file's), plus the budget fields
+    '''
+    owner, name = parse_repo(repo_text)
+    data, found = _load(cff_text or "")
+    if found:
+        raise CffError("The CITATION.cff cannot be read, so its authors cannot be compared",
+                       found)
+    authors = data.get("authors")
+    authors = [auth for auth in authors if isinstance(auth, dict)] \
+        if isinstance(authors, list) else []
+    max_contributors = max(1, min(int(max_contributors), 100))
+    gh = GitHub(valid_token(token), own=own_token)
+    base = f"/repos/{owner}/{name}"
+    gh.require(2, "Reading the repository")
+    repo = gh.get(base)
+    if repo.get("private") and not gh.own:
+        raise CffError(gh.missing_message())   # as in gather(): a shared token opens nothing private
+    listed = gh.get(f"{base}/contributors", params={"per_page": max_contributors},
+                    optional=True) or []
+    gh.require(2 * len(listed), f"Reading {len(listed)} contributor profiles")
+    people, bots, failures = _people(gh, listed[:max_contributors], roster)
+    new, entries = [], []
+    for per in people:
+        if _in_file(per, authors):
+            continue
+        notes = [per["note"]] if per.get("note") else []
+        entry = None
+        if per["name"]:
+            # A former employee's current affiliation is the user's to say, as in build()
+            # and an ORCID is written only in the form CFF accepts, as there.
+            entry = build_author({"login": per["login"]}, per["name"],
+                                 orcid_url(str(per["orcid"] or "")),
+                                 None if per["alumni"] else per["affiliation"] or None, None)
+            entries.append(entry)
+            if per["alumni"]:
+                notes.append("former Janelia employee: add their current affiliation, if any")
+        else:
+            notes.append("no name on GitHub, so no entry is offered")
+        new.append({"login": per["login"], "name": per["name"],
+                    "contributions": per["contributions"], "note": "; ".join(notes),
+                    "entry": bool(entry)})
+    snippet = ""
+    if entries:
+        snippet = yaml.dump(entries, Dumper=NoAliasDumper, default_flow_style=False,
+                            sort_keys=False, allow_unicode=True, width=80)
+        snippet = textwrap.indent(snippet, " " * _author_indent(cff_text))
+    return {"repo": f"{owner}/{name}", "new": new, "considered": len(people),
+            "capped": len(listed) >= max_contributors, "bots": bots, "snippet": snippet,
+            "failures": failures, "remaining": gh.remaining, "limit": gh.limit,
+            "authenticated": gh.authenticated, "expires": expiry_info(gh.expires)}
 
 
 def roster_lookup_factory(find_by_family):
