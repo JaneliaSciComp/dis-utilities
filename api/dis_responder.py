@@ -74,7 +74,7 @@ from dis_state import CVTERM, PROJECT
 # on the image. feat -> minor, everything else -> patch, in the same commit as
 # the change. Forgetting is survivable: ocbuild warns that the tag already
 # exists in the ImageStream rather than silently overwriting it.
-__version__ = "120.149.0"
+__version__ = "120.149.1"
 # Database
 DB = {}
 INSENSITIVE = Collation(locale='en', strength=CollationStrength.PRIMARY)
@@ -6128,8 +6128,11 @@ def _register_openapi_components(spec):
         "properties": {
             "version": {"type": "string"},
             "requests": {"type": "integer"},
-            "start_time": {"type": "string"},
-            "uptime": {"type": "string"},
+            "start_time": {"type": "string",
+                           "description": "When this worker process started (server "
+                                          "local time)"},
+            "uptime": {"type": "string",
+                       "description": "Time since start_time"},
             "current_time": {"type": "string",
                              "description": "Current server time with UTC offset"},
             "python": {"type": "string"},
@@ -6410,7 +6413,9 @@ def stats():
     '''
     tbt = time() - app.config['LAST_TRANSACTION']
     result = initialize_result()
-    start = datetime.fromtimestamp(app.config['START_TIME']).strftime('%Y-%m-%d %H:%M:%S')
+    # STARTDT is when this worker started. START_TIME is not: before_request
+    # resets it on every request to time the response, so here it reads as now.
+    start = app.config['STARTDT'].strftime('%Y-%m-%d %H:%M:%S')
     up_time = datetime.now() - app.config['STARTDT']
     result['stats'] = {"version": __version__,
                        "requests": app.config['COUNTER'],
