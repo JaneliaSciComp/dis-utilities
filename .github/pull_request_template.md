@@ -14,7 +14,7 @@
       first things the next reader wants.
     - Reach for a table when the rule differs per field, per case or per route.
 
-  No checklist here on purpose: tests.yml runs the full suite on 3.10 and 3.12
+  No checklist here on purpose: tests.yml runs the full suite on 3.11 and 3.12
   for every PR, so nothing below asks you to confirm what CI already proves.
 
   Delete this comment or leave it - it does not render either way.
