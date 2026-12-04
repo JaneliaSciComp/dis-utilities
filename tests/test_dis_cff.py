@@ -222,9 +222,8 @@ def test_own_token_reads_a_private_repository(monkeypatch):
     assert state["name"] == "priv"
     assert any("This repository is private" in warning for warning in state["warnings"])
     assert any("already has a CITATION.cff" in warning for warning in state["warnings"])
-    # The anonymous raw host is tried first and never sees the token
-    assert calls == [(f"{C.RAW}/o/priv/HEAD/CITATION.cff", None),
-                     (f"{C.API}/repos/o/priv/contents/CITATION.cff", f"Bearer {OWN}")]
+    # With a token the file is asked for through the API; the token goes nowhere else
+    assert calls == [(f"{C.API}/repos/o/priv/contents/CITATION.cff", f"Bearer {OWN}")]
 
 
 def test_shared_token_does_not_open_a_private_repository(monkeypatch):
@@ -295,6 +294,74 @@ def test_existing_cff_says_when_the_token_itself_is_refused(monkeypatch):
         C.existing_cff("o", "priv", "ghp_" + "d" * 30)
     with pytest.raises(C.CffError, match="Contents"):
         C.existing_cff("o", "priv", "ghp_" + "n" * 30)
+
+
+def fake_file_hosts(monkeypatch, raw, api=None):
+    ''' The two hosts a CITATION.cff is read from.
+        Keyword arguments:
+          raw, api: what each answers: a FakeResponse, or None for no answer at all
+        Returns:
+          List that collects (url, Authorization) for each request
+    '''
+    calls = []
+
+    def get(url, timeout=0, headers=None):  # pylint: disable=unused-argument
+        calls.append((url, (headers or {}).get("Authorization")))
+        resp = raw if url.startswith(C.RAW) else api
+        if resp is None:
+            raise C.requests.ConnectionError("no answer")
+        return resp
+
+    monkeypatch.setattr(C.requests, "get", get)
+    return calls
+
+
+def test_read_cff_reads_through_the_api_when_given_a_token(monkeypatch):
+    # The raw host answers from a cache that can be five minutes behind the repository
+    calls = fake_file_hosts(monkeypatch, FakeResponse(text="old\n"), FakeResponse(text="new\n"))
+    assert C.read_cff("o", "pub", OWN) == {"text": "new\n", "why": "", "cached": False}
+    assert calls == [(f"{C.API}/repos/o/pub/contents/CITATION.cff", f"Bearer {OWN}")]
+    del calls[:]
+    assert C.read_cff("o", "pub") == {"text": "old\n", "why": "", "cached": True}
+    assert calls == [(f"{C.RAW}/o/pub/HEAD/CITATION.cff", None)]     # no token, none sent
+
+
+@pytest.mark.parametrize("api", [None, FakeResponse(500), FakeResponse(401),
+                                 FakeResponse(403, text="API rate limit exceeded")])
+def test_read_cff_falls_back_to_the_public_copy(monkeypatch, api):
+    # The API not giving the file does not hide one that anybody can read
+    calls = fake_file_hosts(monkeypatch, FakeResponse(text="public\n"), api)
+    assert C.read_cff("o", "pub", OWN) == {"text": "public\n", "why": "", "cached": True}
+    assert [auth for _, auth in calls] == [f"Bearer {OWN}", None]
+
+
+@pytest.mark.parametrize("raw, api, token, why", [
+    (FakeResponse(404), None, None, "absent"),
+    (FakeResponse(404), FakeResponse(404), OWN, "absent"),
+    (None, None, None, "unreachable"),
+    (FakeResponse(503), None, None, "unreachable"),
+    (FakeResponse(429), None, None, "unreachable"),
+    (None, None, OWN, "unreachable"),
+    # The API could not be asked, so a private repository's file cannot be ruled out
+    (FakeResponse(404), None, OWN, "unreachable"),
+    (FakeResponse(404), FakeResponse(500), OWN, "unreachable"),
+    (FakeResponse(text="x" * (C.MAX_CFF_BYTES + 1)), None, None, "too large"),
+    (FakeResponse(404), FakeResponse(text="x" * (C.MAX_CFF_BYTES + 1)), OWN, "too large"),
+])
+def test_read_cff_says_why_there_is_no_file_to_give(monkeypatch, raw, api, token, why):
+    # "Absent" sends someone to build a new file, which would replace the one that is
+    # there after all: it is said only when GitHub said so.
+    fake_file_hosts(monkeypatch, raw, api)
+    assert C.read_cff("o", "r", token) == {"text": None, "why": why, "cached": False}
+    assert C.existing_cff("o", "r", token) is None
+
+
+def test_a_file_is_read_with_unix_line_ends(monkeypatch):
+    fake_file_hosts(monkeypatch, FakeResponse(text="authors:\r\n  - name: x\r\n"))
+    text = C.read_cff("o", "r")["text"]
+    assert text == "authors:\n  - name: x\n"
+    assert C._author_indent(text) == 2                    # pylint: disable=protected-access
+    assert C.unix_lines("a\r\nb\rc\n") == "a\nb\nc\n" and C.unix_lines(None) == ""
 
 
 # ---- the DOI Zenodo holds for a repository (Zenodo is faked) ----------------
