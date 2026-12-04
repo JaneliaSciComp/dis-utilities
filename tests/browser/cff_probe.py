@@ -1,20 +1,25 @@
 #!/usr/bin/env python
-''' Two checks of the CITATION.cff builder that only a real browser can make.
+''' Checks of the CITATION.cff builder that only a real browser can make.
 
     tests/test_cff_pages.py reads the builder's pages as text. It cannot see what a
-    browser does with them, and two faults of the builder were of that kind:
+    browser does with them, and three faults of the builder were of that kind:
 
       * A press on Build CITATION.cff was lost. Text appearing under the token field
         between mouse-down and mouse-up moved the button from under the pointer, and
         the browser dropped the click.
-      * The token fields were password fields, so a password manager could take the
-        form for a sign-in and fill in a saved user name beside them. They are now
-        text fields whose contents the stylesheet hides.
+      * So was the first click on a checkbox or a link below the token field, straight
+        after a token had been typed there: only the buttons that send the form were
+        kept still. The first page and the page about an existing file both have
+        such things below the token.
+      * The token field was a password field, so a password manager could take the
+        form for a sign-in and fill in a saved user name beside it. It is now a
+        text field whose contents the stylesheet hides.
 
     This serves the real pages (the page tests' fake GitHub behind them, the site's
     own templates and stylesheet around them) to a headless Chrome on this machine,
-    presses the button with real mouse events at several widths and timings, and
-    reads the token fields as Chrome renders them.
+    presses the form's buttons with real mouse events at several widths and timings,
+    clicks what is below the token after typing one, and reads the token field as
+    Chrome renders it.
 
     It is not part of the pytest run: it needs Chrome, takes a minute or so, and
     depends on timing. Run it by hand after changing the builder's forms or scripts:
@@ -23,8 +28,8 @@
 
     Options:
       --control          put the old behavior back in the served pages and pass only
-                         if the checks then fail, which shows they can still see the
-                         faults they are here for
+                         if every check then fails, which shows they can still see
+                         the faults they are here for
       --screenshots DIR  save pictures of the token field in DIR
       --chrome PATH      the Chrome or Chromium to use (or set CHROME), if it is not
                          in one of the usual places
@@ -61,7 +66,8 @@ CHROMES = ('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
            'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser')
 REPO = 'o/r'                               # a repository the fake GitHub has
 TYPED = 'github_pat_' + 'h' * 24           # a token typed by hand; not a real one
-BUTTON = "document.querySelector('#cff_form button[type=submit]')"
+# The form's buttons that are pressed, by what they say: both sit below the token lines
+BUTTONS = {'Build CITATION.cff': 'cff_build', 'Update CITATION.cff': 'cff_update'}
 
 # Runs before anything else in every page: the count of forms that would have been
 # sent. None is sent, so the page stays where it is and can be read afterwards.
@@ -79,14 +85,60 @@ SETTLED = '''document.readyState === 'complete' && window.SUBMITTED === 0
   && !!document.getElementById('repo') && document.getElementById('repo').value === ''
   && document.getElementById('cff_token_status').textContent.indexOf('Token is valid') === 0'''
 
-LOOK = f'''(function () {{
-  var box = {BUTTON}.getBoundingClientRect();
-  return {{top: box.top, left: box.left, width: box.width, height: box.height,
-          sent: window.SUBMITTED, typed: document.getElementById('repo').value}};
-}})()'''
+LOOK = '''(function () {
+  var box = document.getElementById('%s').getBoundingClientRect();
+  return {top: box.top, left: box.left, width: box.width, height: box.height,
+          sent: window.SUBMITTED, typed: document.getElementById('repo').value};
+})()'''
+
+# The page about an existing file, once its remembered token has been checked
+SETTLED_FILE = '''document.readyState === 'complete' && !!document.getElementById('cff_content')
+  && document.getElementById('cff_token_status').textContent.indexOf('Token is valid') === 0'''
+
+# Sends the first page's form for the fake GitHub's o/full, as Update CITATION.cff
+# does. submit() fires no submit event, so COUNT_SUBMITS does not stop it.
+TO_FILE = '''(function () {
+  var form = document.getElementById('cff_form');
+  document.getElementById('repo').value = 'o/full';
+  form.action = '/cff_update';
+  form.submit();
+  return true;
+})()'''
+
+# What sits below the token lines and is not one of the first page's buttons: the
+# page it is on ('first', or the one about an existing 'file'), a selector for it,
+# and what it is called here. The page about a file has its buttons there too.
+BELOW_TOKEN = [('first', '#today', "Use today's date"),
+               ('first', '#emails', 'Include public profile email addresses'),
+               ('first', '#cff_form summary', 'Which token to use'),
+               ('file', '#cff_form summary', 'Which token to use'),
+               ('file', '#cff_form a.btn-link', 'Start over'),
+               ('file', '#cff_reload', 'Reload from GitHub')]
+
+# Counts the clicks that reach one of them, brings it into view, and puts the cursor
+# in the token field. A link is not followed, so the page stays to be read.
+WATCH = '''(function (selector) {
+  var target = document.querySelector(selector);
+  window.CLICKS = 0;
+  target.addEventListener('click', function (event) {
+    window.CLICKS++;
+    if (target.tagName === 'A') { event.preventDefault(); }
+  });
+  target.scrollIntoView({block: 'center'});
+  document.getElementById('cff_token').focus({preventScroll: true});
+  return true;
+})(%s)'''
+
+SPOT = '''(function (selector) {
+  var target = document.querySelector(selector), box = target.getBoundingClientRect();
+  var x = box.left + box.width / 2, y = box.top + box.height / 2;
+  var under = document.elementFromPoint(x, y);
+  return {x: x, y: y, top: box.top, on: !!under && target.contains(under),
+          clicks: window.CLICKS};
+})(%s)'''
 
 FIELDS = '''(function () {
-  return ['cff_token', 'u_token'].map(function (id) {
+  return ['cff_token'].map(function (id) {
     var field = document.getElementById(id);
     return {id: id, type: field.type, length: field.value.length,
             hidden: getComputedStyle(field).webkitTextSecurity,
@@ -102,11 +154,15 @@ PRESSES = [(width, part, delay, 0.06, 0.12)
 SLOWER = [(800, 0.75, 0.04, 0.65, 0.2),    # the check starts while the button is down
           (800, 0.25, 0.04, 0.06, 1.5),    # a slow press
           (800, 0.25, 0.04, 1.5, 0.12)]    # typed, waited for the answer, then pressed
+# The existing file's button shares the form, so a few presses on it are enough
+ON_UPDATE = [(1400, 0.25, 0.04, 0.06, 0.12), (800, 0.75, 0.4, 0.06, 0.12),
+             (800, 0.25, 0.04, 0.65, 0.2)]
 
-# --control: the page as it was when presses were lost (the repository checked on
-# leaving its field, the answer drawn at once, no height kept for the lines, the
-# second line empty until a repository is known), and with password-type token
-# fields. Each pair is (what the page has now, what it had).
+# --control: the page as it was when presses and clicks were lost (the repository
+# checked on leaving its field, the answer drawn at once whatever was being pressed,
+# no height kept for the lines, the second line empty until a repository is known),
+# and with a password-type token field. Each pair is (what the page has now, what it
+# had).
 OLD_BEHAVIOR = (
     ("  function hold() { holdUntil = Date.now() + 3000; }", "  function hold() {}"),
     ("  function reserve(on) { o.status.style.minHeight = o.access.style.minHeight = "
@@ -287,50 +343,52 @@ def open_page(chrome, address, width):
     time.sleep(0.2)
 
 
-def press(chrome, address, switches, case):
-    ''' Type a repository, then press Build CITATION.cff with the mouse.
+def press(chrome, address, switches, case, label):
+    ''' Type a repository, then press one of the form's buttons with the mouse.
         Returns:
           How far the button moved while it was down, how far by the end, and
           whether the form was sent
     '''
-    width, part, delay, wait, held = case
+    part, delay, wait, held = case[1:]
+    button = f"document.getElementById('{BUTTONS[label]}')"
+    look = LOOK % BUTTONS[label]
     switches['delay'] = delay
-    open_page(chrome, address, width)
-    chrome.evaluate(f"{BUTTON}.scrollIntoView({{block: 'center'}});"
+    open_page(chrome, address, case[0])
+    chrome.evaluate(f"{button}.scrollIntoView({{block: 'center'}});"
                     "document.getElementById('repo').focus({preventScroll: true}); true")
     chrome.call('Input.insertText', text=REPO)
     time.sleep(wait)
-    start = chrome.evaluate(LOOK)
+    start = chrome.evaluate(look)
     at = {'x': start['left'] + start['width'] / 2, 'y': start['top'] + start['height'] * part}
     # The press must start on the button itself, or the run says nothing
-    if not chrome.evaluate(f"document.elementFromPoint({at['x']}, {at['y']}) === {BUTTON}"):
-        raise Unusable(f"the Build button is not under the pointer (its top is at "
+    if not chrome.evaluate(f"document.elementFromPoint({at['x']}, {at['y']}) === {button}"):
+        raise Unusable(f"the {label} button is not under the pointer (its top is at "
                        f"{start['top']:.0f} px)")
     chrome.call('Input.dispatchMouseEvent', type='mouseMoved', **at)
     chrome.call('Input.dispatchMouseEvent', type='mousePressed', button='left',
                 clickCount=1, **at)
     time.sleep(held)
-    down = chrome.evaluate(LOOK)
+    down = chrome.evaluate(look)
     chrome.call('Input.dispatchMouseEvent', type='mouseReleased', button='left',
                 clickCount=1, **at)
     time.sleep(0.9)
-    end = chrome.evaluate(LOOK)
+    end = chrome.evaluate(look)
     if end['typed'] != REPO:
         raise Unusable(f"the repository field holds {end['typed']!r}, not {REPO!r}")
     return {'moved': round(down['top'] - start['top']),
             'after': round(end['top'] - start['top']), 'sent': end['sent'] == 1}
 
 
-def lost_presses(chrome, address, switches, cases):
-    ''' Press the button once per case, saying what happened.
+def lost_presses(chrome, address, switches, cases, label='Build CITATION.cff'):
+    ''' Press a button once per case, saying what happened.
         Returns:
           The number of presses that were lost or during which the button moved
     '''
-    print('Presses on Build CITATION.cff:')
+    print(f'Presses on {label}:')
     bad = 0
     for case in cases:
         width, part, delay, wait, held = case
-        got = press(chrome, address, switches, case)
+        got = press(chrome, address, switches, case, label)
         bad += not got['sent'] or got['moved'] != 0
         print(f"  {width:>4} px wide, {'upper' if part < 0.5 else 'lower'} part, "
               f"answer after {delay * 1000:>3.0f} ms, pressed {wait * 1000:>4.0f} ms after "
@@ -340,8 +398,71 @@ def lost_presses(chrome, address, switches, cases):
     return bad
 
 
+def open_file_page(chrome, address, width):
+    ''' The page about an existing file, reached as a user reaches it: from a fresh
+        /cff, by sending its form. Ready once its remembered token has been checked. '''
+    open_page(chrome, address, width)
+    chrome.evaluate(TO_FILE)
+    time.sleep(0.5)                     # the first page is gone before anything is asked
+    chrome.wait_for(SETTLED_FILE, 'the page about an existing file did not load and settle')
+    time.sleep(0.2)
+
+
+def click_below(chrome, address, switches, case):
+    ''' Type a token by hand, then click once on something below the token lines.
+        Keyword arguments:
+          case: the page ('first' or 'file'), a selector for what is clicked, and the
+                seconds until the token check is answered
+        Returns:
+          How far the thing moved while the mouse was down, and the clicks it got
+    '''
+    where, selector, delay = case
+    spot = SPOT % json.dumps(selector)
+    switches['delay'] = delay
+    (open_file_page if where == 'file' else open_page)(chrome, address, 1400)
+    # The remembered token is forgotten: the lines empty and give up their height, as
+    # on a page where no token has been entered yet
+    chrome.evaluate("document.getElementById('cff_forget').click(); true")
+    chrome.evaluate(WATCH % json.dumps(selector))
+    chrome.call('Input.insertText', text=TYPED)
+    time.sleep(0.1)
+    start = chrome.evaluate(spot)
+    if not start['on']:
+        raise Unusable(f'{selector} is not under the pointer on the {where} page (its top '
+                       f"is at {start['top']:.0f} px)")
+    at = {'x': start['x'], 'y': start['y']}
+    chrome.call('Input.dispatchMouseEvent', type='mouseMoved', **at)
+    chrome.call('Input.dispatchMouseEvent', type='mousePressed', button='left',
+                clickCount=1, **at)
+    time.sleep(0.12)
+    down = chrome.evaluate(spot)
+    chrome.call('Input.dispatchMouseEvent', type='mouseReleased', button='left',
+                clickCount=1, **at)
+    time.sleep(0.8)
+    return {'moved': round(down['top'] - start['top']),
+            'clicks': chrome.evaluate(spot)['clicks']}
+
+
+def lost_clicks(chrome, address, switches):
+    ''' Click each thing below the token lines once, straight after typing a token,
+        saying what happened.
+        Returns:
+          The number of clicks that were lost or during which the thing moved
+    '''
+    print('Clicks below the token, straight after typing one:')
+    bad = 0
+    for where, selector, name in BELOW_TOKEN:
+        for delay in (0.04, 0.4):
+            got = click_below(chrome, address, switches, (where, selector, delay))
+            bad += got['clicks'] != 1 or got['moved'] != 0
+            print(f"  {where:>5} page, {name}, answer after {delay * 1000:>3.0f} ms: moved "
+                  f"{got['moved']:>2} px while down; "
+                  f"{'clicked' if got['clicks'] == 1 else 'LOST'}")
+    return bad
+
+
 def picture(chrome, folder, name):
-    ''' Save a picture of the build form's token field '''
+    ''' Save a picture of the token field '''
     if not folder:
         return
     top = chrome.evaluate("document.getElementById('cff_token').getBoundingClientRect().top"
@@ -353,9 +474,9 @@ def picture(chrome, folder, name):
 
 
 def token_fields(chrome, address, token, folder):
-    ''' Read the token fields as Chrome renders them.
+    ''' Read the token field as Chrome renders it.
         Returns:
-          What is wrong with them: a list, empty when nothing is
+          What is wrong with it: a list, empty when nothing is
     '''
     wrong = []
 
@@ -391,9 +512,10 @@ def token_fields(chrome, address, token, folder):
 
 
 def checks(args, folder):
-    ''' Serve the pages, start Chrome and make both checks.
+    ''' Serve the pages, start Chrome and make the checks.
         Returns:
-          (the number of bad presses, what is wrong with the token fields)
+          (the number of bad presses, the number of bad clicks below the token, what
+           is wrong with the token fields)
     '''
     binary = find_chrome(args.chrome or os.environ.get('CHROME'))
     patch = pytest.MonkeyPatch()
@@ -414,8 +536,12 @@ def checks(args, folder):
                         source=COUNT_SUBMITS + REMEMBER % json.dumps(token))
             bad = lost_presses(chrome, address, switches,
                                PRESSES if args.control else PRESSES + SLOWER)
+            if not args.control:
+                bad += lost_presses(chrome, address, switches, ON_UPDATE,
+                                    'Update CITATION.cff')
+            lost = lost_clicks(chrome, address, switches)
             switches['delay'] = 0.04
-            return bad, token_fields(chrome, address, token, folder)
+            return bad, lost, token_fields(chrome, address, token, folder)
         finally:
             if chrome:
                 chrome.close()
@@ -432,20 +558,21 @@ def run(args):
     folder = Path(args.screenshots).resolve() if args.screenshots else None
     if folder:
         folder.mkdir(parents=True, exist_ok=True)
-    bad, wrong = checks(args, folder)
-    print('Token fields:')
-    for line in wrong or ['text fields, contents hidden, placeholder readable, value sent']:
+    bad, lost, wrong = checks(args, folder)
+    print('Token field:')
+    for line in wrong or ['a text field, contents hidden, placeholder readable, value sent']:
         print(f'  {line}')
     if folder:
         print(f'  pictures are in {folder}')
     if args.control:
         print('\nControl, with the old behavior put back:')
         print(f"  lost presses: {'seen' if bad else 'NOT SEEN'}")
-        print(f"  password-type token fields: {'seen' if wrong else 'NOT SEEN'}")
-        return 0 if bad and wrong else 1
-    print(f"\n{'FAILED' if bad or wrong else 'Passed'}: {bad} bad press(es), "
-          f"{len(wrong)} token field problem(s)")
-    return 1 if bad or wrong else 0
+        print(f"  lost clicks below the token: {'seen' if lost else 'NOT SEEN'}")
+        print(f"  a password-type token field: {'seen' if wrong else 'NOT SEEN'}")
+        return 0 if bad and lost and wrong else 1
+    print(f"\n{'FAILED' if bad or lost or wrong else 'Passed'}: {bad} bad press(es), "
+          f"{lost} bad click(s) below the token, {len(wrong)} token field problem(s)")
+    return 1 if bad or lost or wrong else 0
 
 
 def main():

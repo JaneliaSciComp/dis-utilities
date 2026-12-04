@@ -1139,13 +1139,80 @@ def is_ai_tool(login="", name=""):
     return base in AI_LOGINS or " ".join((name or "").lower().split()) in AI_NAMES
 
 
+def unix_lines(text):
+    ''' Text with LF line ends. A browser posts a text box with CRLF, and a file
+        written on Windows may have them; the patterns that edit a file line by
+        line, and the size limit, are for LF.
+        Keyword arguments:
+          text: any text
+        Returns:
+          The text, with every CRLF and lone CR an LF
+    '''
+    return (text or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def read_cff(owner, name, token=None):
+    ''' The repository's current CITATION.cff and, when there is none to give, why.
+        Given a token, the file is asked for through the API as that token (one
+        request): that is the only way into a private repository, and it gives
+        the file as it is at that moment. Without a token, or when that did not
+        give the file, raw.githubusercontent.com is asked. It is not the API, so
+        it costs none of the request allowance; but it is anonymous, so it cannot
+        see a private repository, and it answers from a cache that can be five
+        minutes behind the repository (Cache-Control: max-age=300; a query string
+        does not get around it). The token goes to api.github.com only.
+        Keyword arguments:
+          owner: repository owner
+          name: repository name
+          token: a GitHub token that may read the repository (already validated;
+                 see valid_token), or None
+        Returns:
+          dict: text (the file with LF line ends, or None), why (with no text:
+                'absent', 'too large', or 'unreachable' when GitHub did not answer
+                or answered with an error, so whether there is a file is not
+                known), cached (the text came from the cache)
+        Raises:
+          CffError: GitHub refused the token itself
+    '''
+    def ask(url, headers=None):
+        try:
+            return requests.get(url, timeout=TIMEOUT,
+                                headers=dict(headers or {}, **{"User-Agent": "dis-utilities-cff"}))
+        except requests.RequestException:
+            return None
+
+    def answer(resp, cached):
+        if len(resp.content) > MAX_CFF_BYTES:
+            return {"text": None, "why": "too large", "cached": False}
+        return {"text": unix_lines(resp.text), "why": "", "cached": cached}
+
+    asked = []
+    if token:
+        asked.append(ask(f"{API}/repos/{owner}/{name}/contents/CITATION.cff",
+                         {"Accept": "application/vnd.github.raw+json",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                          "Authorization": f"Bearer {token}"}))
+        if asked[0] is not None and asked[0].status_code == 200:
+            return answer(asked[0], False)
+    asked.append(ask(f"{RAW}/{owner}/{name}/HEAD/CITATION.cff"))
+    if asked[-1] is not None and asked[-1].status_code == 200:
+        return answer(asked[-1], True)
+    if token and asked[0] is not None:
+        # "No file" would be the wrong thing to say about a token GitHub refused.
+        if asked[0].status_code == 401:
+            raise CffError("GitHub rejected the token (expired, revoked or mistyped)")
+        if asked[0].status_code == 403 and "not accessible" in asked[0].text.lower():
+            raise CffError("GitHub would not let the token read the repository's files. A "
+                           "fine-grained token needs the Contents (read) permission on the "
+                           "repository.")
+    # 404 is GitHub's answer for a file that is not there, and for a repository it
+    # will not show. Anything else leaves the question open.
+    absent = all(resp is not None and resp.status_code == 404 for resp in asked)
+    return {"text": None, "why": "absent" if absent else "unreachable", "cached": False}
+
+
 def existing_cff(owner, name, token=None):
-    ''' The repository's current CITATION.cff text, or None.
-        raw.githubusercontent.com is not the API, so the first try costs none of
-        the request allowance; but it is anonymous, so it cannot see a private
-        repository. Given a token, a file it did not find is asked for once more
-        through the API as that token (one request). The token goes to
-        api.github.com only.
+    ''' The repository's current CITATION.cff text, or None (see read_cff).
         Keyword arguments:
           owner: repository owner
           name: repository name
@@ -1156,31 +1223,7 @@ def existing_cff(owner, name, token=None):
         Raises:
           CffError: GitHub refused the token itself
     '''
-    asked_as_token = False
-    try:
-        resp = requests.get(f"{RAW}/{owner}/{name}/HEAD/CITATION.cff", timeout=TIMEOUT,
-                            headers={"User-Agent": "dis-utilities-cff"})
-        if resp.status_code != 200 and token:
-            asked_as_token = True
-            resp = requests.get(f"{API}/repos/{owner}/{name}/contents/CITATION.cff",
-                                timeout=TIMEOUT,
-                                headers={"Accept": "application/vnd.github.raw+json",
-                                         "X-GitHub-Api-Version": "2022-11-28",
-                                         "User-Agent": "dis-utilities-cff",
-                                         "Authorization": f"Bearer {token}"})
-    except requests.RequestException:
-        return None
-    if asked_as_token:
-        # "No file" would be the wrong thing to say about a token GitHub refused.
-        if resp.status_code == 401:
-            raise CffError("GitHub rejected the token (expired, revoked or mistyped)")
-        if resp.status_code == 403 and "not accessible" in resp.text.lower():
-            raise CffError("GitHub would not let the token read the repository's files. A "
-                           "fine-grained token needs the Contents (read) permission on the "
-                           "repository.")
-    if resp.status_code != 200 or len(resp.content) > MAX_CFF_BYTES:
-        return None
-    return resp.text
+    return read_cff(owner, name, token)["text"]
 
 
 def _people(gh, listed, roster=None, affiliation=None, include_emails=False):
@@ -1340,9 +1383,9 @@ def gather(repo_text, roster=None, token=None, version=None, released=None,
         warnings.append("This repository already has a CITATION.cff. The file built here is "
                         "new, not an edit of that one, so committing it would replace the "
                         "existing file, including its comments and any hand edits. To keep "
-                        "the existing file, use the Update section of the CITATION.cff "
-                        "builder page: it can load the file from GitHub, set a new version, "
-                        "date and DOI, and check your own edits.")
+                        "the existing file, go back to the CITATION.cff builder page and use "
+                        "Update CITATION.cff: it reads the file from GitHub, sets a new "
+                        "version, date and DOI, and checks your own edits.")
     people, bots, failures = _people(gh, listed[:max_contributors], roster, affiliation,
                                      include_emails)
     if failures:
@@ -1661,6 +1704,15 @@ def update_fields(content, changes):
     return out
 
 
+def janelia_today():
+    ''' Today's date at Janelia, not the server's: a container clock is UTC, which is
+        already tomorrow for an afternoon release in Ashburn.
+        Returns:
+          date
+    '''
+    return datetime.now(ZoneInfo("America/New_York")).date()
+
+
 def update_text(content, version=None, released=None, today=False, doi=None,
                 find_doi=None, guess_datacite=None):
     ''' Change the release fields of an existing CITATION.cff and validate it.
@@ -1682,10 +1734,7 @@ def update_text(content, version=None, released=None, today=False, doi=None,
     changes = {}
     if (version or "").strip():
         changes["version"] = version.strip()
-    # Janelia's date, not the server's: a container clock is UTC, which is already
-    # tomorrow for an afternoon release in Ashburn.
-    when = datetime.now(ZoneInfo("America/New_York")).date() if today \
-        else parse_release_date(released)
+    when = janelia_today() if today else parse_release_date(released)
     if when:
         changes["date-released"] = when.isoformat()
     doi = normalize_doi(doi)

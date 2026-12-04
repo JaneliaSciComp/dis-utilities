@@ -26,6 +26,7 @@ import json
 import os
 import re
 import types
+from datetime import date
 from pathlib import Path
 from urllib.parse import quote, unquote
 
@@ -90,7 +91,7 @@ EVIL_NAME = '<script>alert`1`</script> Evil'
 EVIL_ESCAPED = '&lt;script&gt;alert`1`&lt;/script&gt; Evil'
 ASK_OWN = ('it is private. For a private repository, enter a GitHub token of your own '
            'that can read it')
-UPDATE_FORM = "<form method='post' action='/cff_update#cff_update'"
+FORM = "id='cff_form'"
 
 
 def _repo(name, **more):
@@ -196,6 +197,9 @@ class Site:
         self.files = dict(FILES)
         self.zenodo = {4242: dict(ZENODO_FOUND)}    # GitHub repository id -> what Zenodo holds
         self.rate_limited = False
+        # What is wrong with the host files are read from: None (nothing), 'down' (no
+        # answer), or the HTTP status it gives instead of an answer
+        self.file_trouble = None
         self.file_requests = []      # (address, Authorization) of each CITATION.cff request
         self.zenodo_requests = []    # each repository id Zenodo was asked about
 
@@ -220,23 +224,32 @@ class Site:
 
     def file(self, url, timeout=0, headers=None, **_kwargs):   # pylint: disable=unused-argument
         ''' requests.get, which the builder uses only to read a CITATION.cff: the raw
-            host is anonymous, so it has public files only; the API serves a private
-            repository's file to a token that may read it. '''
+            host is anonymous, so it has public files only; the API serves a public
+            repository's file to any token GitHub accepts, and a private one's to a
+            token that may read it. '''
         auth = (headers or {}).get('Authorization')
         self.file_requests.append((url, auth))
+        if self.file_trouble == 'down':
+            raise dis_cff.requests.ConnectionError('no answer')
+        if self.file_trouble:
+            return FakeResponse(self.file_trouble, text='try later')
         if url.startswith(dis_cff.RAW):
             owner, name = url[len(dis_cff.RAW):].strip('/').split('/')[:2]
             text = self.files.get(f'{owner}/{name}')
             return FakeResponse(text=text) if text is not None \
                 else FakeResponse(404, text='404: Not Found')
-        if url == f'{dis_cff.API}/repos/o/priv/contents/CITATION.cff':
+        asked = re.fullmatch(re.escape(dis_cff.API) + r'/repos/(\w+/\w+)/contents/CITATION\.cff',
+                             url)
+        if asked and auth == f'Bearer {DEAD_TOKEN}':
+            return FakeResponse(401, text='{"message": "Bad credentials"}')
+        if asked and asked.group(1) == 'o/priv':
             if auth == f'Bearer {USER_TOKEN}':
                 return FakeResponse(text=PRIVATE_CFF)
-            if auth == f'Bearer {DEAD_TOKEN}':
-                return FakeResponse(401, text='{"message": "Bad credentials"}')
             if auth == f'Bearer {NOPERM_TOKEN}':
                 return FakeResponse(403, text='{"message": "Resource not accessible by '
                                               'personal access token"}')
+        elif asked and auth and asked.group(1) in self.files:
+            return FakeResponse(text=self.files[asked.group(1)])
         return FakeResponse(404, text='{"message": "Not Found"}')
 
     @staticmethod
@@ -347,15 +360,23 @@ def state_from(page):
 
 
 def cff_from(page):
-    ''' The finished file on a result page '''
+    ''' The finished file on the page that shows a newly built one '''
     match = re.search(r"<pre id='cfftext'[^>]*>(.*?)</pre>", page, re.S)
     return html.unescape(match.group(1)) if match else None
 
 
 def box_of(page):
-    ''' The text in the update form's CITATION.cff box '''
-    match = re.search(r"<textarea[^>]*id='u_content'[^>]*>(.*?)</textarea>", page, re.S)
+    ''' The text in the box that holds an existing CITATION.cff, as a browser reads it
+        (it drops the line break that follows the tag, which the page adds for it to
+        drop), or None when the page has no box: no file has been read yet '''
+    match = re.search(r"<textarea[^>]*id='cff_content'[^>]*>\n(.*?)</textarea>", page, re.S)
     return html.unescape(match.group(1)) if match else None
+
+
+def button(page, ident):
+    ''' A button's opening tag, or None when the page does not have it '''
+    match = re.search(rf"<button[^>]*id='{ident}'[^>]*>", page)
+    return match.group(0) if match else None
 
 
 def callouts(page):
@@ -375,22 +396,203 @@ def github_button(page):
 
 def test_the_builder_is_found_in_dis_responder(site):
     assert {'cff_builder', 'cff_update', 'cff_token_status', 'cff_main_html',
-            'cff_selection_html', 'CFF_TOKEN_FIELD', 'CFF_TOKEN_CHECK_JS'} <= BUILDER_NAMES
+            'cff_form_values', 'cff_selection_html', 'CFF_TOKEN_FIELD',
+            'CFF_TOKEN_CHECK_JS'} <= BUILDER_NAMES
     rules = {rule.rule for rule in site.client.application.url_map.iter_rules()}
     assert {'/cff', '/cff_update', '/cff_token_status'} <= rules
 
 
 # ---- the main page -----------------------------------------------------------
 
-def test_the_page_is_under_tools_and_shows_both_forms(site):
+def test_the_page_is_under_tools_and_has_one_form(site):
     resp = site.client.get('/cff')
     page = resp.get_data(as_text=True)
     assert resp.status_code == 200 and '[nav:Tools]' in page
-    assert "id='cff_form'" in page and 'Update an existing CITATION.cff' in page
+    assert page.count('<form') == 1 and FORM in page
     assert 'Zenodo, figshare, Code Ocean' in page       # the DOI label names no one registrar
-    assert 'Left blank, Zenodo is asked whether it archives this repository' in page
+    assert 'Zenodo is asked whether it archives this repository' in page
     # The form may carry a token, so no page of the builder is kept by a cache
     assert resp.headers.get('Cache-Control') == 'no-store'
+
+
+def test_what_every_button_uses_is_asked_for_once(site):
+    # The page used to have a form for a new file and another for an existing one,
+    # each with its own repository, token, version, date and DOI.
+    first = (site.get('/cff'), site.post('/cff', {'repo': 'o/missing'}),
+             site.update(repo='o/none'))
+    existing = (site.update(repo='o/full', version='2.0'), site.whonew(repo='o/team'),
+                site.update(repo='o/has'))
+    for page in first + existing:
+        assert page.count('<form') == 1
+        for name in ('repo', 'token', 'version', 'released', 'today', 'doi'):
+            assert page.count(f"name='{name}'") == 1, name
+    # What only a new file uses is in the same form on the first page, and is not
+    # asked for on a page about an existing file
+    for name in ('affiliation', 'cite_doi', 'emails'):
+        assert all(page.count(f"name='{name}'") == 1 for page in first), name
+        assert not any(f"name='{name}'" in page for page in existing), name
+
+
+def test_a_page_about_an_existing_file_shows_only_that_file_and_only_once(site):
+    # An update used to come back as the result with the whole first page under it:
+    # the file twice, the introduction, and a card for building a new file.
+    for page in (site.update(repo='o/full'), site.update(repo='o/full', version='2.0'),
+                 site.whonew(repo='o/team'), site.update(repo='o/full', fetch='1'),
+                 site.update(repo='o/has')):
+        assert page.count('<textarea') == 1 and "id='cfftext'" not in page
+        assert 'Builds a CITATION.cff from a GitHub' not in page
+        assert '<h5>New file</h5>' not in page and button(page, 'cff_build') is None
+        # Every button says what kind it is: one with no type would send the form
+        assert not re.search(r"<button(?![^>]*\btype=)", page)
+    page = site.update(repo='https://github.com/o/full/tree/main', version='2.0')
+    # The repository is a heading and travels unseen: the box holds that one's file
+    assert '<h4>o/full</h4>' in page
+    assert "<input type='hidden' id='repo' name='repo' value='o/full'>" in page
+    # The message, then the file with what takes it away, then what changes it
+    assert page.index('callout-success') < page.index('>Copy<') < page.index("id='cff_content'") \
+        < page.index("id='version'") < page.index("id='cff_token'") \
+        < page.index("id='cff_update'") < page.index("id='cff_whonew'") \
+        < page.index("id='cff_reload'")
+    # Start over goes back to the first page, with the repository filled in
+    assert "<a href='/cff?repo=o%2Ffull' class='btn btn-link'>Start over</a>" in page
+    assert "value='o/full'" in site.get('/cff?repo=o%2Ffull')
+
+
+def test_copy_and_download_take_the_text_as_it_is_in_the_box(site):
+    page = site.update(repo='o/full', version='2.0')
+    assert "return box ? box.value : document.getElementById('cfftext').textContent" in page
+    assert page.count("onclick='navigator.clipboard.writeText(cffText())'") == 2   # Copy, GitHub
+    assert "new Blob([cffText()]" in page
+    # ... so the page says when that text has been edited and not checked since, and
+    # what takes it away is off until Update has checked it
+    note = re.search(r"<span id='cff_edited'[^>]*>([^<]*)</span>", page)
+    assert 'visibility:hidden' in note.group(0) and 'not checked yet' in note.group(1)
+    assert 'the buttons above are off until Update has checked it' in note.group(1)
+    assert "var edited = box.value !== box.defaultValue;" in page
+    assert "note.style.visibility = edited ? 'visible' : 'hidden';" in page
+    assert page.count('cff-take') == 4          # Copy, Download, the GitHub button; the script
+    assert "document.querySelectorAll('.cff-take')" in page
+    assert 'control.disabled = edited;' in page
+    assert "control.classList.toggle('disabled', edited);" in page       # the link among them
+    # A browser that puts edited text back in the box fires no input event for it
+    assert "box.addEventListener('input', mark);" in page
+    assert "window.addEventListener('pageshow', mark);" in page
+    # A newly built file is not in a box, and is taken as displayed
+    built = site.build(site.step_two('o/r')[1], ('use', 'rob'))
+    assert box_of(built) is None and "id='cff_edited'" not in built
+    assert "onclick='navigator.clipboard.writeText(cffText())'" in built
+
+
+def test_a_file_is_offered_to_take_away_only_once_it_has_passed_the_check(site):
+    # Copy, Download and the GitHub button used to sit under "This CITATION.cff is not
+    # valid", with the instruction to save the file in the repository root.
+    def offers(page):
+        return ('>Copy<' in page, '>Download<' in page, github_button(page) is not None,
+                'in the repository root' in page)
+    for page in (site.update(repo='o/has'),                       # failed the check
+                 site.update(repo='o/has', version='1'),
+                 site.update(content='x: [', repo='o/full'),      # cannot be read
+                 site.update(repo='o/full', fetch='1'),           # loaded, not checked
+                 site.whonew(repo='o/team')):                     # compared, not checked
+        assert box_of(page) is not None and offers(page) == (False, False, False, False)
+        assert 'are offered once this text has passed the check: click Update' in page
+        assert 'cffText' not in page
+        # The box still says when it has been edited
+        note = re.search(r"<span id='cff_edited'[^>]*>([^<]*)</span>", page)
+        assert note.group(1) == 'Edited, and not checked yet.'
+    for page in (site.update(repo='o/full'), site.update(repo='o/full', version='2.0'),
+                 site.update(repo='o/full', content=EDITED)):
+        assert offers(page) == (True, True, True, True)
+        assert 'are offered once this text has passed' not in page
+
+
+def test_a_file_that_starts_with_a_blank_line_keeps_it_in_the_box(site):
+    # A browser drops a line break that directly follows <textarea>
+    page = site.update(content='\n' + OLD)
+    assert "max-width:900px'>\n\n# keep me" in page and box_of(page) == '\n' + OLD
+
+
+def test_each_card_has_its_own_buttons(site):
+    home = site.get('/cff')
+    assert home.index('<h5>New file</h5>') < home.index("id='cff_build'") \
+        < home.index('<h5>Existing file</h5>') < home.index("id='cff_update'") \
+        < home.index("id='cff_whonew'")
+    # Build goes to the form's own address; the existing file's buttons to theirs
+    assert "action='/cff'" in home and 'formaction' not in button(home, 'cff_build')
+    for ident in ('cff_update', 'cff_whonew'):
+        assert "formaction='/cff_update'" in button(home, ident)
+    assert "name='whonew' value='1'" in button(home, 'cff_whonew')
+    assert "name='whonew'" not in button(home, 'cff_update')
+
+
+def test_an_existing_file_comes_from_github_so_the_first_page_has_no_box(site):
+    home = site.get('/cff')
+    assert box_of(home) is None and '<textarea' not in home
+    assert button(home, 'cff_reload') is None
+    # Once the repository's file has been read it is in a box, to edit and check again
+    page = site.update(repo='o/full')
+    assert box_of(page) == OLD and "action='/cff_update'" in page
+    assert "name='fetch' value='1'" in button(page, 'cff_reload')
+
+
+def test_what_was_entered_is_kept_until_it_has_been_used(site):
+    form = {'repo': 'o/full', 'version': '2.0', 'released': '2026-12-01', 'affiliation': 'X U',
+            'cite_doi': '10.1234/x', 'doi': '10.5281/zenodo.9', 'emails': '1'}
+    # A button that sets nothing, and an update that did not go ahead
+    for page in (site.whonew(**form), site.update(fetch='1', **form),
+                 site.update(**dict(form, repo='o/has'))):
+        assert box_of(page) is not None
+        for typed in ('2.0', '2026-12-01', '10.5281/zenodo.9'):
+            assert f"value='{typed}'" in page
+        assert "id='today' name='today' value='1'>" in page         # not ticked, so not ticked
+    # A page that could not go ahead is the first page again, with everything on it
+    for page in (site.post('/cff', dict(form, repo='o/missing')),
+                 site.update(**dict(form, repo='o/none'))):
+        for typed in ('2.0', '2026-12-01', 'X U', '10.1234/x', '10.5281/zenodo.9'):
+            assert f"value='{typed}'" in page
+        assert "id='emails' name='emails' value='1' checked" in page
+        assert "id='today' name='today' value='1'>" in page
+
+
+def test_what_an_update_has_set_is_not_set_again(site):
+    # The version, date and DOI used to stay in their fields after an update, so the
+    # next Update applied them again to the result: a hand edit of one of those lines
+    # was put back, and every later check said "Set version = ..." as if it had.
+    page = site.update(repo='o/full', version='2.0', released='2026-12-01',
+                       doi='10.5281/zenodo.9')
+    assert 'Set version = 2.0, date-released = 2026-12-01, doi = 10.5281/zenodo.9' in page
+    for name in ('version', 'released', 'doi'):
+        assert re.search(rf"<input[^>]*id='{name}'[^>]*value=''", page), name
+    assert "<input type='hidden' id='repo' name='repo' value='o/full'>" in page
+    # What a browser sends back from that page, with one of those lines edited by hand
+    fields = {name: re.search(rf"id='{name}'[^>]*value='([^']*)'", page).group(1)
+              for name in ('repo', 'version', 'released', 'doi')}
+    edited = box_of(page).replace("version: '2.0'", "version: '2.0.1'")
+    assert edited != box_of(page)
+    again = site.update(content=edited, **fields)
+    assert yaml.safe_load(box_of(again))['version'] == '2.0.1'
+    assert 'The text from the box is valid CFF 1.2.0' in again and 'Set version' not in again
+    # Today's date is not stamped again on a later day either
+    page = site.update(repo='o/full', today='1')
+    assert 'Set date-released' in page and "id='today' name='today' value='1'>" in page
+
+
+def test_a_typed_date_is_switched_off_while_todays_date_is_ticked(site):
+    # A date typed beside a ticked "Use today's date" used to be passed over without a
+    # word. Both pages have the fields, and the script that goes with them.
+    for page in (site.get('/cff'), site.update(repo='o/full')):
+        assert page.index("id='today'") < page.index('function sync() { date.disabled = '
+                                                     'today.checked; }')
+        assert "today.addEventListener('change', sync);" in page
+        assert "window.addEventListener('pageshow', sync);" in page
+
+
+def test_the_token_help_is_folded_but_what_happens_to_the_token_is_not(site):
+    home = site.get('/cff')
+    shown, folded = home.split('<details')
+    assert 'It is sent to GitHub only, is not stored by DIS' in shown
+    assert '<summary>Which token to use</summary>' in folded
+    assert 'Contents: read-only' in folded.split('</details>')[0]
 
 
 def test_prefilled_values_are_escaped(site):
@@ -409,9 +611,7 @@ def test_a_pasted_browser_address_is_accepted(site):
 
 
 def test_the_forms_carry_the_class_the_stylesheet_targets(site):
-    home = site.get('/cff')
-    assert "id='cff_form' class='cff-form'" in home
-    assert "action='/cff_update#cff_update' class='cff-form'" in home
+    assert "id='cff_form' class='cff-form'" in site.get('/cff')
     assert "id='cff_select_form' class='cff-form'" in site.post('/cff', {'repo': 'o/r'})
 
 
@@ -508,6 +708,17 @@ def test_github_failures_are_messages_with_the_form(site):
 def test_a_malformed_token_is_rejected_before_use(site):
     page = site.post('/cff', {'repo': 'o/r', 'token': 'bad token!'})
     assert 'does not look like a GitHub token' in page
+
+
+def test_todays_date_can_be_asked_for_on_a_new_file_too(site, monkeypatch):
+    # It was offered for an existing file only. Ticked, it wins over a typed date.
+    monkeypatch.setattr(dis_cff, 'janelia_today', lambda: date(2026, 12, 4))
+    assert site.step_two('o/r', today='1', released='2020-01-01')[1]['date'] == '2026-12-04'
+    assert site.step_two('o/r', released='2020-01-01')[1]['date'] == '2020-01-01'
+    assert site.step_two('o/r')[1]['date'] == '2026-11-24'       # the latest release's
+    # ... as it always could be for an existing one
+    text = box_of(site.update(repo='o/full', today='1'))
+    assert yaml.safe_load(text)['date-released'] == '2026-12-04'
 
 
 # ---- building the file -------------------------------------------------------
@@ -613,27 +824,42 @@ def test_a_person_whose_name_starts_like_a_tools_is_accepted(site):
 
 def test_update_sets_the_version_and_keeps_everything_else(site):
     page = site.update(content=OLD, version='2.0', released='2026-12-01')
-    text = cff_from(page)
+    text = box_of(page)
     assert '# keep me' in text and yaml.safe_load(text)['version'] == '2.0'
-    assert 'Nothing else in the file was touched' in page and 'version = 2.0' in page
-    assert 'valid CFF 1.2.0' in page
-    # Only the result, with the update form under it
-    assert 'Updated CITATION.cff' in page and "id='cff_form'" not in page
-    assert "id='cff_update'" in page
+    assert ('Set version = 2.0, date-released = 2026-12-01 in the text from the box. Nothing '
+            'else in it was touched, and the result is valid CFF 1.2.0.') in page
+    # Updating again starts from the result
+    text = box_of(site.update(content=text, doi='10.5281/zenodo.9'))
+    assert yaml.safe_load(text)['version'] == '2.0' and '10.5281/zenodo.9' in text
+
+
+def test_update_reads_the_file_from_the_repository(site):
+    page = site.update(repo='o/full', version='7.0')
+    text = box_of(page)
+    assert yaml.safe_load(text)['version'] == '7.0' and '# keep me' in text
+    assert 'Set version = 7.0 in the file read from o/full.' in page
+    assert site.file_requests == [(f'{dis_cff.RAW}/o/full/HEAD/CITATION.cff', None)]
+    # With nothing to set, the repository's file is checked and shown as it is
+    page = site.update(repo='o/full')
+    assert box_of(page) == OLD and 'callout-success' in page
+    assert ('The file read from o/full is valid CFF 1.2.0. No version, date or DOI was given, '
+            'so nothing was changed: it is shown exactly as it is in the repository.') in page
 
 
 def test_update_with_nothing_to_set_checks_the_file_and_returns_it(site):
     page = site.update(content=OLD)
-    assert 'Nothing to update' not in page and cff_from(page) == OLD
-    assert 'No version, date or DOI was given' in page
+    assert 'Nothing to update' not in page and box_of(page) == OLD
+    assert ('The text from the box is valid CFF 1.2.0. No version, date or DOI was given, so '
+            'nothing was changed.') in page
+    assert 'read from' not in page
 
 
 def test_update_keeps_hand_edits(site):
     page = site.update(content=EDITED)
-    assert cff_from(page) == EDITED and 'Update an existing CITATION.cff' in page
-    assert 'Updated CITATION.cff' not in page and 'CITATION.cff checked' in page
+    assert box_of(page) == EDITED
+    assert 'is valid CFF 1.2.0' in page and 'Nothing else in it was touched' not in page
     # ... and applies a new version on top of them
-    text = cff_from(site.update(content=EDITED, version='4.0'))
+    text = box_of(site.update(content=EDITED, version='4.0'))
     assert 'Extra Person' in text and yaml.safe_load(text)['version'] == '4.0'
 
 
@@ -650,12 +876,12 @@ def test_a_failed_update_lists_each_problem(site):
     assert "class='callout callout-error' role='alert'" in page
     assert 'nothing was changed. 2 problems to fix' in page
     assert page.count('<li>Unknown field') == 2
-    assert page.index("id='cff_update'") < page.index('callout-error')
+    assert page.index('callout-error') < page.index(FORM)
 
 
 def test_a_mistyped_orcid_is_a_warning_not_a_refusal(site):
     page = site.update(content=MISTYPED_ORCID)
-    assert 'CITATION.cff checked' in page and 'fails its check digit' in page
+    assert 'is valid CFF 1.2.0' in page and 'fails its check digit' in page
     assert 'authors[0].orcid' in page
     assert 'Warning: The file is valid, with 1 thing to check' in page
     page = site.update(content=MISTYPED_ORCID, version='9')
@@ -672,14 +898,23 @@ def test_a_one_line_error_is_a_callout_with_no_list(site):
 
 
 def test_update_with_nothing_to_work_on_is_reported(site):
-    assert 'There is no CITATION.cff text to update' in site.update(version='1')
-    assert 'No CITATION.cff was found' in site.update(repo='o/none', version='1')
+    # No box and no repository: there is nowhere for a file to come from
+    page = site.update(version='1')
+    assert 'Enter the repository whose CITATION.cff should be updated' in page
+    assert box_of(page) is None
+    page = site.update(repo='o/none', version='1')
+    assert 'No CITATION.cff was found' in page and box_of(page) is None
 
 
-def test_update_reads_and_validates_the_repositorys_file(site):
-    # o/has holds a file that is not valid CFF
+def test_a_repository_file_that_fails_the_check_is_put_in_the_box(site):
+    # o/has holds a file that is not valid CFF. It could not be seen before; now it
+    # can be put right in its box and checked again.
     page = site.update(repo='o/has', version='1')
-    assert 'not be valid' in page or 'Missing required' in page
+    assert 'not be valid' in page and 'Missing required' in page
+    assert box_of(page) == 'cff-version: 1.2.0\n' and "id='cfftext'" not in page
+    page = site.update(repo='o/has')
+    assert 'This CITATION.cff is not valid' in page
+    assert box_of(page) == 'cff-version: 1.2.0\n'
 
 
 def test_update_refuses_files_that_would_be_costly_to_read(site):
@@ -690,6 +925,32 @@ def test_update_refuses_files_that_would_be_costly_to_read(site):
         f"{chr(98 + i)}: &{chr(98 + i)} [{','.join(['*' + chr(97 + i)] * 9)}]\n"
         for i in range(8))
     assert 'aliases' in site.update(content=bomb, version='1')
+
+
+def test_text_from_the_box_arrives_as_a_browser_posts_it(site):
+    # A browser posts a text box with CRLF line ends. The tests above post LF, as no
+    # browser does, so none of them saw what CRLF did: entries offered with no indent,
+    # an updated file with both kinds of line end, a size limit met early.
+    def as_posted(text):
+        return text.replace('\n', '\r\n')
+    page = site.update(content=as_posted(OLD), version='2.0')
+    assert '\r' not in page and box_of(page) == OLD.replace("'1.0'", "'2.0'")
+    assert box_of(site.update(content=as_posted(EDITED))) == EDITED
+    # Entries for new contributors are indented like the file's own, and paste into it
+    page = site.whonew(repo='o/team', content=as_posted(TEAM))
+    snippet = html.unescape(re.search(r"<pre id='cffnew'[^>]*>(.*?)</pre>", page, re.S).group(1))
+    assert snippet.startswith('  - family-names: Scarlett\n')
+    assert dis_cff.problems(box_of(page) + snippet) == []
+    # A file within the size limit as it is in the repository is within it when it
+    # comes back from the box
+    large = OLD + '# pad\n' * ((dis_cff.MAX_CFF_BYTES - len(OLD) - 600) // 6)
+    assert len(large) < dis_cff.MAX_CFF_BYTES < len(as_posted(large))
+    page = site.update(content=as_posted(large))
+    assert 'too large' not in page and 'is valid CFF 1.2.0' in page
+    # A file in the repository that was written with CRLF is read the same way
+    site.files['o/team'] = as_posted(TEAM)
+    page = site.whonew(repo='o/team')
+    assert box_of(page) == TEAM and "'>  - family-names: Scarlett\n" in page
 
 
 def test_update_output_is_escaped(site):
@@ -703,33 +964,62 @@ def test_what_can_carry_a_token_is_post_only(site, url):
     assert site.client.get(url).status_code == 405
 
 
-# ---- Load from GitHub --------------------------------------------------------
+# ---- Reload from GitHub ------------------------------------------------------
 
 def test_load_fills_the_box_and_changes_nothing(site):
     page = site.update(repo='o/full', fetch='1', version='7.0', released='2026-12-01',
-                       content='stale pasted text')
+                       content='text edited beyond repair')
     assert ('Loaded the CITATION.cff from o/full. Fill in any of the version, release date '
             'and DOI, or edit the text in the box, then click Update. This replaced the '
             'text that was in the box.') in page
     assert 'callout-success' in page
     assert box_of(page) == OLD
     assert "value='7.0'" in page and "value='2026-12-01'" in page    # what was typed stays
-    assert 'Updated CITATION.cff' not in page and "id='cfftext'" not in page
+    assert 'Nothing else in it was touched' not in page       # nothing was set
     # Load then Update
-    text = cff_from(site.update(repo='o/full', content=box_of(page), version='7.0'))
+    text = box_of(site.update(repo='o/full', content=box_of(page), version='7.0'))
     assert yaml.safe_load(text)['version'] == '7.0' and '# keep me' in text
 
 
-def test_enter_in_a_text_box_presses_update_not_load(site):
-    page = site.get('/cff')
-    assert "name='fetch' value='1'" in page and 'Load from GitHub' in page
-    first = re.search(r"<button type='submit'([^>]*)>", page[page.index(UPDATE_FORM):]).group(1)
-    assert 'sr-only' in first and "name='fetch'" not in first
+def test_load_says_it_replaced_the_text_only_when_it_did(site):
+    # It used to say so whenever the box held text, which on a file's page is always:
+    # after an untouched box it read as if edits had been lost.
+    lost = 'This replaced the text that was in the box.'
+    first = site.update(repo='o/full', fetch='1')              # from the first page: no box yet
+    assert 'Loaded the CITATION.cff from o/full' in first and lost not in first
+    as_posted = box_of(first).replace('\n', '\r\n')            # the box, as a browser sends it
+    assert lost not in site.update(repo='o/full', fetch='1', content=as_posted)
+    # A check that only closed the file with a line end changed nothing worth a warning
+    assert lost not in site.update(repo='o/full', fetch='1', content=OLD + '\n')
+    assert lost in site.update(repo='o/full', fetch='1', content=as_posted + 'extra: 1\r\n')
+    assert lost in site.update(repo='o/full', fetch='1', content=EDITED)
+
+
+def test_enter_does_nothing_until_the_page_is_about_an_existing_file(site):
+    # A form's first submit button is what Enter in a text box presses
+    def first_button(page):
+        found = re.search(r"<button type='submit'([^>]*)>([^<]*)</button>",
+                          page[page.index(FORM):])
+        return found.group(1), found.group(2)
+    # The first page has a card for a new file and one for an existing file, and Enter
+    # cannot know which is meant: it used to build a new file, at two GitHub requests
+    # per contributor. A first button that is disabled makes Enter do nothing.
+    for home in (site.get('/cff'), site.post('/cff', {'repo': 'o/missing'}),
+                 site.update(repo='o/none')):
+        attributes, label = first_button(home)
+        assert label == '' and ' disabled ' in attributes and ' hidden ' in attributes
+        assert 'formaction' not in attributes and 'name=' not in attributes
+    # On an existing file's page, Enter updates it. It never reloads it.
+    for page in (site.update(repo='o/full'), site.whonew(repo='o/team'),
+                 site.update(repo='o/full', fetch='1', content=EDITED)):
+        attributes, label = first_button(page)
+        assert label == 'Update CITATION.cff' and "action='/cff_update'" in page
+        assert "name='fetch'" not in attributes and "name='whonew'" not in attributes
 
 
 def test_load_problems_are_reported_with_the_entries_kept(site):
-    page = site.update(repo='', fetch='1')
-    assert 'Enter a repository to load' in page and "name='fetch'" in page
+    page = site.update(repo='', fetch='1', content=EDITED)
+    assert 'Enter a repository to load' in page and box_of(page) == EDITED
     page = site.update(repo='o/none', fetch='1', version='9')
     assert 'No CITATION.cff was found in o/none' in page and "value='9'" in page
     assert 'is not a GitHub repository' in site.update(repo='not a repo', fetch='1')
@@ -749,24 +1039,28 @@ def test_load_accepts_a_pasted_browser_address(site):
     ({'repo': 'not a repo', 'fetch': '1'}, 'is not a GitHub repository'),
     ({'repo': 'o/full', 'fetch': '1'}, 'Loaded the CITATION.cff from o/full'),
     ({'content': 'title: t\n'}, 'This CITATION.cff is not valid'),
-    ({'version': '1'}, 'no CITATION.cff text'),
+    ({'version': '1'}, 'Enter the repository whose CITATION.cff should be updated'),
     ({'repo': 'o/team', 'whonew': '1', 'content': TEAM}, 'are not among the file&#x27;s authors'),
 ])
-def test_an_update_message_sits_under_its_heading_on_the_whole_page(site, form, notice):
-    # Not a bare update form: the page keeps its menu, introduction and build form
+def test_an_update_message_sits_above_the_form(site, form, notice):
+    # The page keeps its menu, and the message is where it is seen
     page = site.update(**form)
-    assert '[nav:Tools]' in page and 'Builds a CITATION.cff from a GitHub' in page
-    assert (page.index("id='cff_form'") < page.index("id='cff_update'")
-            < page.index(notice) < page.index(UPDATE_FORM))
+    assert page.index('[nav:Tools]') < page.index(notice) < page.index(FORM)
+    # With no file to show, the page is the first one, introduction and all; with
+    # one, it is about that file
+    assert ('Builds a CITATION.cff from a GitHub' in page) == (box_of(page) is None)
 
 
-def test_an_unreadable_file_still_shows_the_whole_page(site):
+def test_an_unreadable_file_stays_in_its_box(site):
     page = site.update(content='x: [', version='1')
-    assert "id='cff_form'" in page and "id='cff_update'" in page
+    assert FORM in page and box_of(page) == 'x: [' and 'callout-error' in page
 
 
-def test_the_update_form_returns_to_its_own_section(site):
-    assert "action='/cff_update#cff_update'" in site.get('/cff')
+def test_the_first_page_never_has_a_box(site):
+    # Building a new file takes no file: whatever is sent with the form is ignored
+    page = site.post('/cff', {'repo': 'o/missing', 'content': EDITED})
+    assert 'does not exist, or it is private' in page and box_of(page) is None
+    assert 'Extra Person' not in page
 
 
 @pytest.mark.parametrize('form, said', [
@@ -842,17 +1136,16 @@ def test_token_status_ignores_a_hostile_repository_value(site):
     assert resp.headers.get('Cache-Control') == 'no-store'
 
 
-def test_both_forms_have_token_lines_from_one_shared_checker(site):
-    home = site.get('/cff')
-    assert "id='cff_token_status'" in home and "id='cff_token_repo'" in home
-    update_form = home[home.index(UPDATE_FORM):]
-    assert "id='u_token_status'" in update_form and "id='u_token_repo'" in update_form
-    assert "repo: document.getElementById('u_repo')" in update_form
-    assert "status: document.getElementById('u_token_status')" in update_form
-    # Both forms include the checker; it is defined once, and each makes its own line
-    assert home.count('window.disCffTokenLine = window.disCffTokenLine ||') == 2
-    assert home.count('window.disCffTokenLine({') == 2
-    assert 'sent.repo = where' in home       # the repository goes with the token check
+def test_the_one_token_field_has_its_two_lines_on_every_page_with_the_form(site):
+    for page in (site.get('/cff'), site.update(repo='o/full', version='2.0'),
+                 site.whonew(repo='o/team'), site.post('/cff', {'repo': 'o/missing'})):
+        assert page.count("id='cff_token'") == 1
+        assert page.count("id='cff_token_status'") == 1
+        assert page.count("id='cff_token_repo'") == 1
+        assert "repo: document.getElementById('repo')" not in page     # it is passed as a variable
+        assert page.count('window.disCffTokenLine({tok: tok, repo: repo,') == 1
+        assert page.count('window.disCffTokenLine = window.disCffTokenLine ||') == 1
+        assert 'sent.repo = where' in page       # the repository goes with the token check
 
 
 def test_nothing_is_redrawn_while_a_button_is_being_pressed(site):
@@ -861,8 +1154,15 @@ def test_nothing_is_redrawn_while_a_button_is_being_pressed(site):
     home = site.get('/cff')
     assert "o.repo.addEventListener('change'" not in home
     assert "o.repo.addEventListener('input'" in home       # asked when typing pauses
-    assert "button.addEventListener('pointerdown', hold)" in home
     assert 'window.addEventListener(kind, release)' in home
+    # Not only a button: after a token was typed, the first click on a checkbox or a
+    # link below it was lost in the same way. A press anywhere holds the redraw, and
+    # the lines take their height while the token is still being typed.
+    for page in (home, site.update(repo='o/full')):
+        assert 'document.addEventListener(kind, hold, true);' in page
+        assert "button.addEventListener('pointerdown', hold)" not in page
+        assert ("o.tok.addEventListener('input', function () {\n"
+                "    if (o.tok.value.trim()) { reserve(true); } else { clear(); }") in page
 
 
 # ---- the token is a secret, but not a sign-in password -----------------------
@@ -879,15 +1179,18 @@ def test_no_page_has_a_password_field(site):
         assert "type='password'" not in page and 'type="password"' not in page
 
 
-@pytest.mark.parametrize('ident', ['cff_token', 'u_token'])
-def test_a_token_field_is_hidden_text_that_nothing_keeps(site, ident):
-    tag = re.search(rf"<input[^>]*id='{ident}'[^>]*>", site.get('/cff')).group(0)
+@pytest.mark.parametrize('form', [None, {'repo': 'o/full', 'version': '2.0'},
+                                  {'repo': 'o/team', 'whonew': '1'}])
+def test_the_token_field_is_hidden_text_that_nothing_keeps(site, form):
+    page = site.get('/cff') if form is None else site.update(token=USER_TOKEN, **form)
+    tag = re.search(r"<input[^>]*id='cff_token'[^>]*>", page).group(0)
     assert "type='text'" in tag and "name='token'" in tag
     assert '-webkit-text-security:disc' in tag
     assert "autocomplete='off'" in tag and "spellcheck='false'" in tag
     assert 'value=' not in tag          # the server never writes a token into a page
     assert 'data-1p-ignore' in tag and "data-lpignore='true'" in tag
     assert "data-bwignore='true'" in tag
+    assert USER_TOKEN not in page
 
 
 def test_a_browser_that_cannot_hide_the_text_gets_a_password_field(site):
@@ -896,9 +1199,33 @@ def test_a_browser_that_cannot_hide_the_text_gets_a_password_field(site):
     assert "o.tok.type = 'password'" in home
 
 
-def test_the_update_form_fills_a_remembered_token_in_the_browser(site):
-    home = site.get('/cff')
-    assert "localStorage.getItem('dis_cff_github_token')" in home.split("id='u_token'")[1]
+def test_a_page_says_when_the_token_it_was_given_is_gone(site):
+    # A token typed without Remember is not on the page that comes back, where the
+    # buttons would go on without it: for a private repository they failed, and
+    # nothing said why.
+    gone = 'The token you entered was used once and was not kept.'
+    for page in (site.update(repo='o/priv', token=USER_TOKEN),
+                 site.update(repo='o/full', fetch='1', token=USER_TOKEN),
+                 site.whonew(repo='o/team', token=USER_TOKEN),
+                 site.update(repo='o/none', token=USER_TOKEN),         # the first page again
+                 site.post('/cff', {'repo': 'o/missing', 'token': USER_TOKEN})):
+        line = re.search(r"<div id='cff_token_status'[^>]*>([^<]*)</div>", page)
+        assert line.group(1).startswith(gone) and 'color:goldenrod' in line.group(0)
+        assert 'tick Remember' in line.group(1) and USER_TOKEN not in page
+        # A token the browser has remembered is put back, and its check replaces the line
+        assert 'if (tok.value) { line.check(false); }' in page
+    for page in (site.get('/cff'), site.get('/cff?token=' + USER_TOKEN),
+                 site.update(repo='o/full'), site.post('/cff', {'repo': 'o/missing'})):
+        line = re.search(r"<div id='cff_token_status'[^>]*>([^<]*)</div>", page)
+        assert line.group(1) == '' and 'goldenrod' not in line.group(0)
+
+
+def test_a_page_that_comes_back_fills_a_remembered_token_in_the_browser(site):
+    # The field comes back empty, so the browser puts a remembered token in it again
+    for page in (site.get('/cff'), site.update(repo='o/full', token=USER_TOKEN)):
+        script = page.split("id='cff_token'")[1]
+        assert "var KEY = 'dis_cff_github_token'" in script
+        assert 'if (saved && !tok.value) { tok.value = saved; rem.checked = true; }' in script
 
 
 # ---- private repositories ----------------------------------------------------
@@ -939,7 +1266,7 @@ def test_the_users_own_token_opens_a_private_repository(site, monkeypatch):
     assert any('already has a CITATION.cff' in warning for warning in state['warnings'])
     # The file is read as the user's token on api.github.com only
     assert site.sent_to(dis_cff.API) == [f'Bearer {USER_TOKEN}']
-    assert site.sent_to(dis_cff.RAW) == [None]
+    assert site.sent_to(dis_cff.RAW) == []
     assert USER_TOKEN not in page and SERVER_TOKEN not in page and 'your token' in page
     built = site.build(state, ('use', 'rob'))
     assert 'repository-code: https://github.com/o/priv' in cff_from(built)
@@ -960,9 +1287,9 @@ def test_load_reads_a_private_file_with_the_users_token(site):
     assert 'Loaded the CITATION.cff from o/priv' in page and box_of(page) == PRIVATE_CFF
     # The token is not written back into the page, and goes to api.github.com only
     assert USER_TOKEN not in page
-    assert re.search(r"<input[^>]*id='u_token'[^>]*value=", page) is None
+    assert re.search(r"<input[^>]*id='cff_token'[^>]*value=", page) is None
     assert site.sent_to(dis_cff.API) == [f'Bearer {USER_TOKEN}']
-    assert site.sent_to(dis_cff.RAW) == [None]
+    assert site.sent_to(dis_cff.RAW) == []
 
 
 def test_load_never_uses_the_servers_token(site, monkeypatch):
@@ -988,22 +1315,80 @@ def test_load_says_what_is_wrong_with_a_token(site, token, said, unsaid):
     assert unsaid is None or unsaid not in page
 
 
-def test_load_from_a_public_repository_does_not_send_the_token(site):
-    page = site.update(repo='o/full', fetch='1', token=USER_TOKEN)
-    assert 'Loaded the CITATION.cff from o/full' in page
-    assert site.file_requests == [(f'{dis_cff.RAW}/o/full/HEAD/CITATION.cff', None)]
+def test_a_file_read_without_a_token_may_be_minutes_old_and_the_page_says_so(site):
+    # raw.githubusercontent.com answers from a cache (Cache-Control: max-age=300): a
+    # reload soon after a commit used to show the file as it was before, with no word.
+    said = 'GitHub served this file from a cache that can be up to five minutes behind'
+    for form in ({'fetch': '1'}, {}, {'version': '2.0'}, {'whonew': '1'}):
+        site.file_requests.clear()
+        page = site.update(repo='o/team', **form)
+        assert box_of(page) is not None and said in page
+        assert page.index('callout-body') < page.index(said) < page.index(FORM)
+        assert site.file_requests == [(f'{dis_cff.RAW}/o/team/HEAD/CITATION.cff', None)]
+    # With the user's token the file is read through the API, as it is at that moment.
+    # The token goes to api.github.com and nowhere else.
+    for form in ({'fetch': '1'}, {}, {'version': '2.0'}, {'whonew': '1'}):
+        site.file_requests.clear()
+        page = site.update(repo='o/team', token=USER_TOKEN, **form)
+        assert box_of(page) is not None and said not in page
+        assert site.file_requests == [(f'{dis_cff.API}/repos/o/team/contents/CITATION.cff',
+                                       f'Bearer {USER_TOKEN}')]
+    # A page whose text came from the box read nothing, so it says nothing of a cache
+    assert said not in site.update(repo='o/team', content=TEAM)
+    assert said not in site.update(repo='o/none')
 
 
-def test_update_with_an_empty_box_reads_a_private_file(site):
+def test_a_token_github_refuses_does_not_hide_a_public_file(site):
+    # The API turns the token away; the file is public, so it is read without it
+    page = site.update(repo='o/full', fetch='1', token=DEAD_TOKEN)
+    assert 'Loaded the CITATION.cff from o/full' in page and box_of(page) == OLD
+    assert 'served this file from a cache' in page
+    assert site.sent_to(dis_cff.RAW) == [None]
+
+
+@pytest.mark.parametrize('trouble', ['down', 503, 429])
+def test_a_github_that_cannot_be_asked_is_not_a_repository_without_a_file(site, trouble):
+    # "No CITATION.cff was found" sends someone to build a new file, whose result would
+    # replace the one that is there after all.
+    site.file_trouble = trouble
+    for form in ({}, {'fetch': '1'}, {'whonew': '1'}, {'token': USER_TOKEN}):
+        page = site.update(repo='o/full', **form)
+        assert 'No CITATION.cff was found' not in page and box_of(page) is None
+        assert ('GitHub could not be asked for the CITATION.cff of o/full just now: it did '
+                'not answer, or answered with an error. Whether the repository has one is '
+                'not known') in page
+        assert 'callout-error' in page and USER_TOKEN not in page
+    # A box that holds text is kept
+    page = site.update(repo='o/full', fetch='1', content=EDITED)
+    assert 'could not be asked' in page and box_of(page) == EDITED
+
+
+def test_a_file_too_large_or_empty_is_said_to_be_that(site):
+    site.files['o/full'] = 'x' * (dis_cff.MAX_CFF_BYTES + 1)
+    page = site.update(repo='o/full')
+    assert 'The CITATION.cff in o/full is larger than this page reads (200 KB)' in page
+    assert 'No CITATION.cff was found' not in page and box_of(page) is None
+    site.files['o/full'] = ' \n'
+    page = site.update(repo='o/full', fetch='1')
+    assert 'The CITATION.cff in o/full is empty' in page and box_of(page) is None
+    # A repository with no file is still said to have none, with what to do if it is private
+    page = site.update(repo='o/none')
+    assert 'No CITATION.cff was found in o/none (on its default branch)' in page
+    assert 'enter a GitHub token of your own' in page
+
+
+def test_update_reads_a_private_file_with_the_users_token(site):
     page = site.update(repo='o/priv', version='2.0', token=USER_TOKEN)
-    text = cff_from(page)
+    text = box_of(page)
     assert yaml.safe_load(text)['version'] == '2.0' and '# private note' in text
     assert USER_TOKEN not in page
+    # ... and never with the server's
+    assert 'No CITATION.cff was found in o/priv' in site.update(repo='o/priv', version='2.0')
 
 
-def test_update_of_pasted_text_asks_github_for_nothing(site):
+def test_update_of_the_text_in_the_box_asks_github_for_nothing(site):
     page = site.update(repo='o/priv', content=PRIVATE_CFF, version='3.0', token=USER_TOKEN)
-    assert yaml.safe_load(cff_from(page))['version'] == '3.0'
+    assert yaml.safe_load(box_of(page))['version'] == '3.0'
     assert not site.file_requests
 
 
@@ -1113,20 +1498,14 @@ def test_an_update_result_opens_the_file_on_github(site):
     label, href, _ = github_button(site.update(repo='o/full', version='5.0'))
     assert label == 'Open on GitHub'
     assert href == 'https://github.com/o/full/blob/HEAD/CITATION.cff'
-    # Pasted text with no repository, or a value that is not one: no button
+    # Text with no repository beside it, or a value that is not one: no button
     page = site.update(content=OLD, version='5.0')
-    assert cff_from(page) is not None and github_button(page) is None
+    assert box_of(page) is not None and github_button(page) is None
     page = site.update(content=OLD, version='5.0', repo='<script>alert(1)</script>')
     assert '<script>alert(1)' not in page and github_button(page) is None
 
 
 # ---- contributors who are not among the file's authors -----------------------
-
-def test_the_update_form_has_the_check_for_new_contributors_button(site):
-    home = site.get('/cff')
-    assert "<button type='submit' name='whonew' value='1'" in home
-    assert 'Check for new contributors</button>' in home
-
 
 def test_new_contributors_are_listed_against_the_file(site):
     page = site.whonew(repo='o/team', content=TEAM, version='3.0')
@@ -1181,10 +1560,13 @@ def test_new_contributors_matches_an_author_by_orcid(site):
     assert '3 of the 4 contributors' in site.whonew(repo='o/team', content=renamed)
 
 
-def test_new_contributors_loads_the_file_when_the_box_is_empty(site):
+def test_new_contributors_reads_the_file_from_the_repository(site):
+    # From the first page there is no box: the file is read, and the box appears
     page = site.whonew(repo='o/team')
     assert 'Loaded the CITATION.cff from o/team. 3 of the 4 contributors' in page
     assert box_of(page) == TEAM
+    # A box that was emptied is filled from the repository in the same way
+    assert box_of(site.whonew(repo='o/team', content='  \n')) == TEAM
     # ... and says so when the repository has none
     page = site.whonew(repo='o/zen')
     assert 'No CITATION.cff was found in o/zen' in page and 'callout-error' in page
@@ -1216,6 +1598,9 @@ def test_new_contributors_reports_what_it_cannot_work_with(site):
 def test_new_contributors_keeps_the_box_when_github_is_rate_limited(site):
     site.rate_limited = True
     page = site.whonew(repo='o/team', content=TEAM)
+    assert 'rate limit' in page.lower() and box_of(page) == TEAM
+    # The file itself is not read through the API, so it is in the box even so
+    page = site.whonew(repo='o/team')
     assert 'rate limit' in page.lower() and box_of(page) == TEAM
 
 
