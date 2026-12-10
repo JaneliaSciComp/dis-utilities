@@ -492,14 +492,32 @@ function checkAllEvidence(btn, tid) {
   });
 }
 
-// Cycle a set of stacked views, showing one at a time. `ids` is a comma-separated
-// list of element ids and `labels` a |-separated list of names in the same order;
-// the button reads as the view currently on screen, not the next one.
-function cycle_view(btn, ids, labels) {
-  const list = ids.split(',');
-  const names = labels.split('|');
-  const state = (parseInt($(btn).attr('data-state') || '0') + 1) % list.length;
-  $(btn).attr('data-state', state);
-  list.forEach(function (id, i) { $('#' + id).toggle(i === state); });
-  $(btn).text('Grouped by ' + names[state]);
+// Stacked views chosen from buttons side by side (dis_html.view_choices): the same
+// records cut several ways, one view on screen at a time. A button's data-view is
+// the id of its view, and the buttons beside it name the other views. `keep` is
+// false when the page itself applies the choice the address already holds.
+function pickView(btn, keep) {
+  btn.parentNode.querySelectorAll('button[data-view]').forEach(function (other) {
+    const on = other === btn;
+    const view = document.getElementById(other.dataset.view);
+    if (view) { view.style.display = on ? '' : 'none'; }
+    other.classList.toggle('active', on);
+    other.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  if (keep !== false) {
+    // The address keeps the choice, so it survives a reload, coming back from a
+    // list, and being sent to someone. replaceState, not a new entry: choosing a
+    // view is not a page to go back to.
+    try {
+      history.replaceState(null, '', '#' + btn.dataset.view);
+    } catch (e) { /* the choice lasts for this visit only */ }
+  }
 }
+
+// On load, put the view the address names (#<view id>) on screen, if a button
+// offers it. Anything else after the # is left alone.
+document.addEventListener('DOMContentLoaded', function () {
+  document.querySelectorAll('button[data-view]').forEach(function (btn) {
+    if ('#' + btn.dataset.view === location.hash) { pickView(btn, false); }
+  });
+});

@@ -55,7 +55,7 @@ from dis_html import (TOPIC_MIN_CONFIDENCE, DOWNLOAD_ICON, NAV, add_jrc_fields, 
                       generate_navbar as _generate_navbar, get_license,
                       oa_status_rank, registrar_switch, render_table, render_warning,
                       safe, see_also, stat_cards, tab_button, tab_pane, tiny_badge,
-                      two_col, year_pulldown as _year_pulldown, yes_no)
+                      two_col, view_choices, year_pulldown as _year_pulldown, yes_no)
 from dis_config import (ARTICLES, CITATION_SOURCE_NAME, DATACITE, DOI, DO_NOT_DISPLAY, EMAIL,
                         EPT_ONE, EPT_TWO, LIBRARY, NCBI_MESH, OAREPORT,
                         OPENALEX, ORCID, PMCID, PMID, PREFERRED_AFF,
@@ -75,7 +75,7 @@ from dis_state import CVTERM, PROJECT
 # on the image. feat -> minor, everything else -> patch, in the same commit as
 # the change. Forgetting is survivable: ocbuild warns that the tag already
 # exists in the ImageStream rather than silently overwriting it.
-__version__ = "120.151.0"
+__version__ = "120.152.0"
 # Database
 DB = {}
 INSENSITIVE = Collation(locale='en', strength=CollationStrength.PRIMARY)
@@ -16708,11 +16708,11 @@ def datacite_dois():
                                         fcell(f"{total:,}", align='center')])
     # One grouping at a time. All three are the same records cut at different depths -
     # their totals agree - so showing all three at once was three answers to one
-    # question. The button names the grouping on screen rather than the next one.
-    html += "<button id='groupbtn' class='btn btn-outline-warning' data-state='0' " \
-            + "onclick=\"cycle_view(this, 'g-types,g-typesub,g-details', " \
-            + "'Type|Type/Subtype|Type/Subtype/Publisher');\">" \
-            + "Grouped by Type</button><br><br>" \
+    # question. The three choices sit side by side with the one on screen marked: the
+    # single button that stepped through them ("Grouped by Type") read as a heading,
+    # and the other two groupings went unfound.
+    html += view_choices([('Type', 'g-types'), ('Type/Subtype', 'g-typesub'),
+                          ('Type/Subtype/Publisher', 'g-details')]) + "<br><br>" \
             + f"<div id='g-types'>{type_table}</div>" \
             + f"<div id='g-typesub' style='display:none'>{sub_table}</div>" \
             + f"<div id='g-details' style='display:none'>{detail_table}</div>"

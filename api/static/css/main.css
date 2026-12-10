@@ -531,6 +531,18 @@ hr {border-color: var(--muted-border);
   vertical-align: -1px;
 }
 
+/* Buttons side by side that put one of several stacked views on screen
+   (dis_html.view_choices): a label, then the choices as one joined group. */
+.view-choices {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.view-choices-label {
+  color: var(--muted-label);
+}
+
 /* Curate tab sections: a <details> per field whose summary line is the
    field's current state. Folded, the tab is four lines that already say what
    the record holds; the controls appear on demand. */
