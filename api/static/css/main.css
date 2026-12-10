@@ -582,6 +582,33 @@ hr {border-color: var(--muted-border);
   -webkit-text-security: none;
 }
 
+/* My bibliography (/bibliography): the formatted list. A hanging indent, as a
+   reference list is set; a numbered style's list is an <ol> and keeps its numbers. */
+.bib-list {
+  max-width: 900px;
+  margin: 0 0 24px;
+}
+div.bib-list .bib-row {
+  padding-left: 2em;
+  text-indent: -2em;
+}
+.bib-row {
+  margin-bottom: 0.7em;
+  overflow-wrap: anywhere;
+}
+/* The link to the work's own page: there to check an entry by, not part of it */
+.bib-doi {
+  font-size: 0.75em;
+  margin-left: 4px;
+  opacity: 0.6;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.bib-doi:hover,
+.bib-doi:focus {
+  opacity: 1;
+}
+
 /* Callouts (dis_html.callout): a message that must not be read past. A tinted
    block with an accent bar, an icon and a bold lead-in. An error means it did
    not go ahead; a warning means it did, but something looks off. The icons and

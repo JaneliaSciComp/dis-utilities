@@ -13,3 +13,4 @@ git+https://github.com/JaneliaSciComp/doi_common.git
 bokeh==3.5.0
 jsonschema>=4
 PyYAML
+citeproc-py==0.12.3

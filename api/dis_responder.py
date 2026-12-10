@@ -47,6 +47,7 @@ from packaging.version import Version
 import jrc_common.jrc_common as JRC
 import doi_common.doi_common as DL
 import dis_plots as DP
+import dis_bibliography
 import dis_cff
 from dis_html import (TOPIC_MIN_CONFIDENCE, DOWNLOAD_ICON, NAV, add_jrc_fields, add_subjects,
                       callout, cell,
@@ -74,7 +75,7 @@ from dis_state import CVTERM, PROJECT
 # on the image. feat -> minor, everything else -> patch, in the same commit as
 # the change. Forgetting is survivable: ocbuild warns that the tag already
 # exists in the ImageStream rather than silently overwriting it.
-__version__ = "120.150.0"
+__version__ = "120.151.0"
 # Database
 DB = {}
 INSENSITIVE = Collation(locale='en', strength=CollationStrength.PRIMARY)
@@ -26385,6 +26386,371 @@ def cff_update():
     # from there, edited, or updated again.
     return page(callout(done, 'success') + cff_warnings_html(result['warnings'], went),
                 result['cff'], True)
+
+
+# My bibliography (/bibliography): the signed-in person's works as a list in a citation
+# style. The list is formatted here, from the records DIS holds (dis_bibliography): no
+# DOI registrar is asked, so a hundred works cost one database query and no waiting on
+# anybody's rate limit. Every name of this page starts bib_ or BIB_, and
+# tests/test_bibliography_pages.py takes exactly those.
+
+# A style only this page has: the DOI registrars cannot be asked for it by this name,
+# so the Copy citation button on a DOI's page does not offer it
+BIB_OWN_STYLES = (('jmla', 'JMLA (Medical Library Association)'),)
+# The styles on offer: those of the Copy citation button on a DOI's page, under its
+# labels, and then this page's own
+BIB_STYLES = tuple((key, label) for key, label in CITATION_STYLE_LABELS + BIB_OWN_STYLES
+                   if key in dis_bibliography.STYLES)
+# Which works: the choice the "Journal/preprint only" switch gives on the person pages
+BIB_WORKS = (('journal', 'Journal articles and preprints'), ('all', 'All works'))
+# The most works one page lists. Formatting takes about 3 ms a work in the slowest
+# style on a developer's machine, and a request that runs past gunicorn's 30 seconds
+# costs its worker. A few people have more than two thousand works on file (data sets,
+# mostly); nearly everyone else never sees a second page.
+BIB_MOST = 1000
+
+# Copy puts the list on the clipboard twice: as HTML, which keeps the italics a style
+# asks for when it is pasted into a document, and as text for where it is pasted into a
+# plain box. Both are put together here and not taken from a selection of the page: a
+# selection carries the page's colors with it, and this page's text is light on dark.
+BIB_RESULT_JS = """
+<script>
+function bibHtml() {
+  var list = document.getElementById('bib_list');
+  var entries = Array.prototype.map.call(list.querySelectorAll('.bib-entry'),
+                                         function (entry) { return entry.innerHTML; });
+  if (list.tagName === 'OL') {
+    return '<ol start="' + list.start + '"><li>' + entries.join('</li><li>') + '</li></ol>';
+  }
+  return '<p>' + entries.join('</p><p>') + '</p>';
+}
+function bibText() {
+  return document.getElementById('bib_text').textContent;
+}
+function bibSaid(message) {
+  document.getElementById('bib_said').textContent = message;
+}
+function bibCopy() {
+  var text = bibText();
+  var done = function () { bibSaid('Copied.'); };
+  var failed = function () {
+    bibSaid('Your browser would not copy it: use Download, or select the list by hand.');
+  };
+  if (!navigator.clipboard) { failed(); return; }
+  var plain = function () { navigator.clipboard.writeText(text).then(done, failed); };
+  if (window.ClipboardItem && navigator.clipboard.write) {
+    navigator.clipboard.write([new ClipboardItem({
+      'text/html': new Blob([bibHtml()], {type: 'text/html'}),
+      'text/plain': new Blob([text], {type: 'text/plain'})
+    })]).then(done, plain);
+  } else {
+    plain();
+  }
+}
+function bibDownload() {
+  var link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([bibText()], {type: 'text/plain'}));
+  link.download = 'bibliography.txt';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+</script>
+"""
+
+
+def bib_page(html):
+    ''' A My bibliography response. Not stored: it is one person's list, and it is
+        made again from the database whenever it is asked for.
+        Keyword arguments:
+          html: page body
+        Returns:
+          Response
+    '''
+    resp = make_response(render_template('general.html', urlroot=request.url_root,
+                                         title="My bibliography", html=html,
+                                         navbar=generate_navbar('Tools')))
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+def bib_form_values(src):
+    ''' What was chosen on the bibliography form: to act on, and to show again
+        Keyword arguments:
+          src: request.args
+        Returns:
+          dict: style (a key of BIB_STYLES), works (a key of BIB_WORKS), noversions
+                (bool), asked (bool: the form was sent, so a list is wanted) and first
+                (int: which work a long list is shown from, counting from 1; the form
+                does not send it, the links under a long list do)
+    '''
+    asked = src.get('go') == '1'
+    style, works = src.get('style'), src.get('works')
+    try:
+        first = max(int(src.get('from') or 1), 1)
+    except ValueError:
+        first = 1
+    return {'style': style if style in dict(BIB_STYLES) else BIB_STYLES[0][0],
+            'works': works if works in dict(BIB_WORKS) else BIB_WORKS[0][0],
+            # A box that is not ticked sends nothing, and so does a first visit. Only a
+            # form that was sent can say the box was cleared; until then it is ticked.
+            'noversions': src.get('noversions') == '1' if asked else True,
+            'asked': asked, 'first': first}
+
+
+def bib_address(values, first=1):
+    ''' The address of a list
+        Keyword arguments:
+          values: bib_form_values output
+          first: the work it is shown from, counting from 1
+        Returns:
+          Address (the choices are keys of BIB_STYLES and BIB_WORKS: nothing to escape)
+    '''
+    return (f"/bibliography?go=1&style={values['style']}&works={values['works']}"
+            + ('&noversions=1' if values['noversions'] else '')
+            + (f"&from={first}" if first > 1 else ''))
+
+
+def bib_form_html(values):
+    ''' The form: a style, which works, and whether versions are left out
+        Keyword arguments:
+          values: bib_form_values output
+        Returns:
+          HTML
+    '''
+    styles = ''.join(f"<option value='{key}'{' selected' if key == values['style'] else ''}>"
+                     f"{escape(label)}</option>" for key, label in BIB_STYLES)
+    works = ''.join("<div class='form-check form-check-inline'><input "
+                    f"class='form-check-input' type='radio' name='works' id='works_{key}' "
+                    f"value='{key}'{' checked' if key == values['works'] else ''}>"
+                    f"<label class='form-check-label' for='works_{key}'>{escape(label)}"
+                    "</label></div>" for key, label in BIB_WORKS)
+    # A GET form: the choices are nothing private, and the address of a list can then be
+    # kept and opened again. It only ever shows the list of whoever is signed in.
+    return ("<form method='get' action='/bibliography' id='bib_form' class='cff-form'>"
+            "<input type='hidden' name='go' value='1'>"
+            "<div style='margin-bottom:12px; max-width:320px'>"
+            "<label for='style' style='display:block'>Style</label>"
+            f"<select class='form-control' id='style' name='style'>{styles}</select></div>"
+            "<fieldset style='margin-bottom:12px'><legend style='font-size:1em; "
+            f"margin-bottom:4px'>Works</legend>{works}</fieldset>"
+            "<div class='form-check'><input class='form-check-input' type='checkbox' "
+            "id='noversions' name='noversions' value='1'"
+            f"{' checked' if values['noversions'] else ''}><label class='form-check-label' "
+            "for='noversions'>Exclude versions</label></div>"
+            f"<div style='{CFF_HINT}; margin-bottom:14px'>A version has a DOI of its own "
+            "beside the DOI of the work it is a version of: the numbered versions of an "
+            "eLife article, or the .v1 and .v2 of a figshare item.</div>"
+            "<button type='submit' id='bib_show' class='btn btn-primary'>"
+            "Show my bibliography</button></form>")
+
+
+def bib_person():
+    ''' Whose bibliography this is: the signed-in person's roster record, found the way
+        /mypapers finds it. Never anyone named in the request.
+        Keyword arguments:
+          None
+        Returns:
+          (roster record, None), or (None, HTML that says why there is none)
+    '''
+    oid = (current_user() or {}).get('orcid')
+    recs = list(DB['dis'].orcid.find({"orcid": oid})) if oid else []
+    if not recs:
+        return None, callout("We have no author record for the ORCID iD you are signed in "
+                             "with, and this page finds your works by it. If that looks "
+                             f"wrong, email the Library at {LIBRARY}.", 'warning')
+    orc = merge_roster_records(recs)
+    if not orc:
+        # More than one person is on this ORCID. A guess could hand someone another
+        # person's works as their own bibliography.
+        return None, callout("Our records put more than one person on your ORCID iD, so "
+                             "this page cannot tell whose works to list. That is a mistake "
+                             f"on our side: please email the Library at {LIBRARY} so we "
+                             "can fix it.")
+    return orc, None
+
+
+def bib_works(orc):
+    ''' Every work on file for a person: the works /mypapers lists, found by their
+        ORCID iD in the deposit, by each employee ID they have had, or by their name.
+        Keyword arguments:
+          orc: roster record from bib_person
+        Returns:
+          list of records from the dois collection, one per DOI
+    '''
+    eids = orc.get('employeeIds') or ([orc['employeeId']] if orc.get('employeeId') else [])
+    seen = {}
+    for eid in eids or [None]:
+        for row in get_dois_for_orcid(orc['orcid'], {**orc, 'employeeId': eid} if eid else orc):
+            seen.setdefault(row['doi'], row)
+    return list(seen.values())
+
+
+def bib_select(rows, values):
+    ''' The works the form asks for, newest first
+        Keyword arguments:
+          rows: bib_works output
+          values: bib_form_values output
+        Returns:
+          list of records
+    '''
+    # journal_or_preprint is the test behind the person pages' switch. is_preprint adds
+    # the preprints a registrar filed as something else, which are formatted as
+    # preprints here and so belong with them.
+    picked = [row for row in rows
+              if (values['works'] == 'all' or journal_or_preprint(row) or DL.is_preprint(row))
+              and not (values['noversions'] and DL.is_version(row))]
+    # A work with no date on file goes last
+    picked.sort(key=lambda row: str(row.get('jrc_publishing_date') or ''), reverse=True)
+    return picked
+
+
+def bib_result_html(entries, values, on_file, chosen, skipped=0):
+    ''' The list, and what takes it away
+        Keyword arguments:
+          entries: dis_bibliography.format_works output: the works shown
+          values: bib_form_values output
+          on_file: how many works are on file for the person, before the form's choices
+          chosen: how many of them the form's choices list
+          skipped: how many of those come before the first one shown (a long list is
+                   shown BIB_MOST at a time)
+        Returns:
+          HTML
+    '''
+    numbered = values['style'] in dis_bibliography.NUMBERED
+    label = dict(BIB_STYLES)[values['style']]
+    pager = ''
+    if chosen > len(entries):
+        shown = (f"Work {skipped + 1:,}" if len(entries) == 1
+                 else f"Works {skipped + 1:,} to {skipped + len(entries):,}")
+        said = f"{shown} of {chosen:,} in {label} style, newest first."
+        links = []
+        if skipped:
+            links.append(f"<a href='{escape(bib_address(values, skipped - BIB_MOST + 1))}'>"
+                         f"&lsaquo; Previous {BIB_MOST:,}</a>")
+        after = chosen - skipped - len(entries)
+        if after:
+            links.append(f"<a href='{escape(bib_address(values, skipped + BIB_MOST + 1))}'>"
+                         f"Next {min(after, BIB_MOST):,} &rsaquo;</a>")
+        pager = (f"<div class='bib-pager' style='max-width:900px; margin:8px 0 12px'>A list "
+                 f"this long is shown {BIB_MOST:,} works at a time, and Copy and Download "
+                 f"take the works shown. {' &middot; '.join(links)}</div>")
+    else:
+        said = f"{chosen:,} work{'' if chosen == 1 else 's'} in {label} style, newest first."
+    left = on_file - chosen
+    if left:
+        said += (f" {left:,} more {'is' if left == 1 else 'are'} on file for you and left "
+                 "out by the choices above.")
+    notice = ''
+    plain = [entry['doi'] for entry in entries if not entry['styled']]
+    if plain:
+        notice = callout(f"{len(plain):,} of these could not be put in {label} style, and "
+                         f"{'is' if len(plain) == 1 else 'are'} listed in a plain form",
+                         'warning', items=plain)
+    # A style that numbers its entries gets a numbered list, which goes on from the
+    # number of the last work before it
+    tag, row, start = ('ol', 'li', f" start='{skipped + 1}'") if numbered else ('div', 'div', '')
+    rows = []
+    for entry in entries:
+        doi = escape(quote(str(entry['doi']), safe='/'))
+        # Beside the entry and not in it: Copy takes the entry alone
+        link = (f" <a class='bib-doi' href='/doiui/{doi}' title='This work in DIS'>"
+                "<span class='fa-solid fa-up-right-from-square' aria-hidden='true'></span>"
+                "<span class='sr-only'>This work in DIS</span></a>")
+        rows.append(f"<{row} class='bib-row'><span class='bib-entry'>{entry['html']}</span>"
+                    f"{link}</{row}>")
+    text = dis_bibliography.as_text(entries, numbered, skipped + 1)
+    # type='button': these are not the form's. bib_text holds what Download saves and
+    # what Copy gives a plain box, as the server wrote it.
+    return (notice
+            + f"<div style='margin:18px 0 8px; max-width:900px'><b>{escape(said)}</b></div>"
+            "<div style='margin:8px 0 12px; max-width:900px'><button type='button' "
+            "class='btn btn-secondary btn-sm' id='bib_copy' onclick='bibCopy()'>Copy</button> "
+            "<button type='button' class='btn btn-secondary btn-sm' id='bib_download' "
+            "onclick='bibDownload()'>Download</button> <span id='bib_said' role='status' "
+            f"style='{CFF_HINT}'></span></div>"
+            f"<div style='{CFF_HINT}; max-width:900px; margin-bottom:12px'>Copy keeps the "
+            "italics when you paste into a document. Download saves the list as plain "
+            "text. These are the works on <a href='/mypapers'>My publications</a>, found "
+            "by your ORCID iD, your employee record or your name: read the list through "
+            "before you use it, because a work found by name alone can be a "
+            "namesake's.</div>" + pager
+            + f"<{tag} id='bib_list' class='bib-list'{start}>{''.join(rows)}</{tag}>"
+            + pager + f"<pre id='bib_text' hidden>{escape(text)}</pre>" + BIB_RESULT_JS)
+
+
+@app.route('/bibliography')
+@restricted
+def bib_show():
+    '''
+    The signed-in person's works as a bibliography in a citation style
+    ---
+    tags:
+      - Tools
+    parameters:
+      - in: query
+        name: style
+        schema:
+          type: string
+        description: apa, ama, nature, cell, chicago or jmla
+      - in: query
+        name: works
+        schema:
+          type: string
+        description: journal (journal articles and preprints) or all
+      - in: query
+        name: noversions
+        schema:
+          type: string
+        description: 1 to leave out version DOIs
+      - in: query
+        name: go
+        schema:
+          type: string
+        description: 1 to show the list; without it the page is the form alone
+    responses:
+      '200':
+        description: HTML form, and the list when it was asked for
+    '''
+    values = bib_form_values(request.args)
+    endpoint_access()
+    intro = ("<div style='font-size:0.9em; color:#a8c4e0; max-width:720px; margin-bottom:14px'>"
+             "Your works as a list in a citation style, ready to paste into a CV, a "
+             "biosketch or a web page. It is made from the records DIS holds for each "
+             "DOI.</div>")
+    form = intro + bib_form_html(values)
+    if not values['asked']:
+        return bib_page(form)
+    try:
+        orc, problem = bib_person()
+        if not orc:
+            return bib_page(problem + form)
+        rows = bib_works(orc)
+        picked = bib_select(rows, values)
+        if not picked:
+            if rows:
+                empty = (f"None of the {len(rows):,} work{'' if len(rows) == 1 else 's'} on "
+                         "file for you fits these choices.")
+            else:
+                empty = ("We have no works on file for you yet. If that looks wrong, email "
+                         f"the Library at {LIBRARY}.")
+            return bib_page(form + callout(empty, 'info'))
+        # A long list is shown BIB_MOST at a time, from a multiple of it: the first page
+        # for an address that asks for a work past the end
+        skipped = (values['first'] - 1) // BIB_MOST * BIB_MOST
+        if skipped >= len(picked):
+            skipped = 0
+        entries = dis_bibliography.format_works(picked[skipped:skipped + BIB_MOST],
+                                                values['style'], DL.is_preprint)
+    except dis_bibliography.BibError as err:
+        return bib_page(callout(str(err)) + form)
+    except Exception as err:
+        # Never echo the exception: a database error can carry the query, and the query
+        # carries an employee ID.
+        print(f"My bibliography failed: {type(err).__name__}")
+        return bib_page(callout('Unexpected error; it has been logged. Please try again.')
+                        + form)
+    return bib_page(form + bib_result_html(entries, values, len(rows), len(picked), skipped))
 
 
 # ******************************************************************************
