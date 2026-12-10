@@ -51,13 +51,20 @@ jobs:
       # pages. Without these four they skip rather than fail, so a run would
       # pass without having tested them. Flask is pinned as api/requirements.txt
       # pins it.
+      #
+      # The My bibliography tests (tests/test_dis_bibliography.py,
+      # tests/test_bibliography_pages.py) need citeproc-py, which formats the
+      # entries, and skip without it in the same way. It is pinned as
+      # api/requirements.txt pins it: the tests hold the library's known faults
+      # and what is done about each, and a new release may move either.
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install pytest \
             "git+https://github.com/JaneliaSciComp/jrc_common.git" \
             "git+https://github.com/JaneliaSciComp/doi_common.git" \
-            "Flask==3.0.3" PyYAML "jsonschema>=4" python-dateutil
+            "Flask==3.0.3" PyYAML "jsonschema>=4" python-dateutil \
+            "citeproc-py==0.12.3"
 
       - name: Report versions
         run: pip list
