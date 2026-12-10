@@ -574,6 +574,38 @@ def column_toggles(table_id, columns, store=None):
             + ''.join(boxes) + "</span>")
 
 
+def view_choices(views, label='Group by'):
+    ''' Buttons side by side that put one of several stacked views on screen
+
+        For a page that holds the same records cut several ways, one view on
+        screen at a time. Every choice is in sight and the one on screen is
+        marked. A single button that stepped through the views read as a
+        heading: nothing said there were other views behind it.
+        Each button drives dis.js pickView(), which shows its view and hides
+        the views of the buttons beside it. The address keeps the choice
+        (#<view id>), so it survives a reload, coming back from a list, and
+        being sent to someone.
+        Keyword arguments:
+          views: list of (label, element id) in display order. The first is the
+                 view on screen to begin with: the page renders the others with
+                 style='display:none'.
+          label: what the choice is between, shown before the buttons
+        Returns:
+          HTML
+    '''
+    buttons = []
+    for num, (name, view) in enumerate(views):
+        # The handler reads the view from the data attribute, and the other
+        # views from the buttons beside it: nothing to quote for JavaScript.
+        buttons.append(f"<button type='button' class='btn btn-outline-warning"
+                       f"{'' if num else ' active'}' aria-pressed='{'false' if num else 'true'}'"
+                       f" data-view='{escape(view)}' onclick='pickView(this)'>"
+                       f"{escape(name)}</button>")
+    return (f"<span class='view-choices'><span class='view-choices-label'>{escape(label)}</span>"
+            f"<span class='btn-group' role='group' aria-label='{escape(label)}'>"
+            + ''.join(buttons) + "</span></span>")
+
+
 def generate_navbar_items(items):
     ''' Recursively render dropdown menu items to any nesting depth. A string
         value is a leaf link; a dict value is a nested submenu (rendered with
