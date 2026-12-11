@@ -26,7 +26,11 @@ marked as former employees (alumni=True).
 If --reset is set, affiliations, group, and group_code are cleared before
 updates are applied; useful for rebuilding stale affiliation data.
 
-Changes are written to MongoDB only when --write is supplied. An audit file
+Changes are written to MongoDB only when --write is supplied, and only the
+fields that changed are written. A record is read early in the run and may
+be written many People calls later, so writing all of it back would undo
+whatever another program or the website changed on it in between (a GitHub
+account, an API token, an authorization). An audit file
 (people_orcid_updates.json) is written for any run that produces updates.
 
 An HTML summary email is sent when --test or --write is supplied: a header
@@ -36,10 +40,11 @@ With Changes table listing every updated author (linked to their /userui/
 record) with a plain-English diff of exactly what changed on their record.
 """
 
-__version__ = '6.3.3'
+__version__ = '6.3.4'
 
 import argparse
 import collections
+import copy
 from datetime import datetime
 import html
 import json
@@ -356,17 +361,45 @@ def update_managed_teams(idresp, row):  # pylint: disable=too-many-branches
     return group_changed or managed_changed or aff_changed
 
 
-def write_record(row):
-    ''' Write record to database
+def field_changes(original, row):
+    ''' What differs, field by field, between a record as it was read and as it
+        stands after this program's changes
+        Keyword arguments:
+          original: copy of the record as it was read
+          row: the record now
+        Returns:
+          (changed, removed): {field: value now} for fields that are new or
+          differ, and the list of fields the record no longer has
+    '''
+    changed = {key: val for key, val in row.items()
+               if key != '_id' and (key not in original or original[key] != val)}
+    removed = sorted(key for key in original if key not in row)
+    return changed, removed
+
+
+def write_record(row, original):
+    ''' Write a record's changed fields to the database. Only those, and never
+        the whole record: it was read earlier in the run, so writing all of it
+        back would undo whatever another program or the website changed on it
+        since - a GitHub account, an API token, an authorization.
         Keyword arguments:
           row: record to write
+          original: copy of the record as it was read
         Returns:
           None
     '''
-    if ARG.WRITE:
-        result = DB['dis']['orcid'].replace_one({'_id': row['_id']}, row)
-        if hasattr(result, 'matched_count') and result.matched_count:
-            COUNT['written'] += result.matched_count
+    changed, removed = field_changes(original, row)
+    LOGGER.debug(f"Fields to write: {sorted(changed)}; to remove: {removed}")
+    if not ARG.WRITE or not (changed or removed):
+        return
+    update = {}
+    if changed:
+        update['$set'] = changed
+    if removed:
+        update['$unset'] = {key: "" for key in removed}
+    result = DB['dis']['orcid'].update_one({'_id': row['_id']}, update)
+    if hasattr(result, 'matched_count') and result.matched_count:
+        COUNT['written'] += result.matched_count
 
 
 def record_updates(idresp, row):
@@ -588,6 +621,9 @@ def update_orcid():  # pylint: disable=too-many-branches
     audit = []
     changes_log = []
     for row in tqdm(rows, total=cnt, desc="Checking People"):
+        # Kept as read, before --reset or People changes anything, so that
+        # write_record can tell which fields this run changed.
+        original = copy.deepcopy(row)
         if ARG.RESET:
             reset_record(row)
         # managed is reset inside update_managed_teams after capturing old value
@@ -608,8 +644,7 @@ def update_orcid():  # pylint: disable=too-many-branches
             if ARG.ALUMNI:
                 LOGGER.warning(f"No People record for {row}")
                 row['alumni'] = True
-                now = datetime.now()
-                row['alumni_date'] = now.strftime("%Y-%m-%d")
+                row['alumni_date'] = datetime.now().strftime("%Y-%m-%d")
                 COUNT['alumni'] += 1
                 dirty = True
             else:
@@ -627,7 +662,7 @@ def update_orcid():  # pylint: disable=too-many-branches
         if dirty:
             audit.append(row)
             COUNT['updated'] += 1
-            write_record(row)
+            write_record(row, original)
             name = f"{row['given'][0]} {row['family'][0]}" \
                    if row.get('given') and row.get('family') else row.get('userIdO365', '?')
             changes_log.append({"name": name, "userId": row.get('userIdO365', ''),
