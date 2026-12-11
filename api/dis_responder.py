@@ -75,7 +75,7 @@ from dis_state import CVTERM, PROJECT
 # on the image. feat -> minor, everything else -> patch, in the same commit as
 # the change. Forgetting is survivable: ocbuild warns that the tag already
 # exists in the ImageStream rather than silently overwriting it.
-__version__ = "120.152.0"
+__version__ = "120.153.0"
 # Database
 DB = {}
 INSENSITIVE = Collation(locale='en', strength=CollationStrength.PRIMARY)
@@ -3552,6 +3552,14 @@ def janelia_tenure(orc):
 #   protocols.io  credited on a protocol we hold. They publish no account list
 #                 and expose no ORCID, so an account alone is invisible to us.
 #   Zenodo        credited on a deposit. Zenodo has no account concept at all.
+#   GitHub        they hold an account the roster records (found by
+#                 sync/bin/sync_github_accounts.py), or a work they are
+#                 credited on names a repository there. No DOI prefix and no
+#                 count: the repositories our works happen to name are a small
+#                 and arbitrary part of what somebody has on GitHub, and a
+#                 number beside the logo reads as the size of their presence
+#                 there. With no query it stays out of the deposit logos on
+#                 /labs and the platform reports.
 PERSON_PLATFORMS = (
     ('ORCID', 'orcid.png', None),
     # Both figshare prefixes: 10.25378 is janelia.figshare.com and 10.6084 is
@@ -3559,7 +3567,27 @@ PERSON_PLATFORMS = (
     ('figshare', 'figshare.png', {"doi": {"$regex": "^10.(25378|6084)/"}}),
     ('protocols.io', 'protocols.png', {"doi": {"$regex": "^10.17504/"}}),
     ('Dryad', 'dryad.png', {"doi": {"$regex": "^10.5061/"}}),
-    ('Zenodo', 'zenodo.png', {"doi": {"$regex": "^10.5281/"}}))
+    ('Zenodo', 'zenodo.png', {"doi": {"$regex": "^10.5281/"}}),
+    ('GitHub', 'github.svg', None))
+# A GitHub login, checked before it is put in a link: the roster field is
+# written by a sync program and by hand, and neither is a reason to trust it.
+GITHUB_LOGIN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}$')
+# owner/repo in a related identifier ("https://github.com/owner/repo/tree/v1.0").
+# This pattern and the set under it are copies of REPOSITORY_URL and
+# NOT_ACCOUNTS in sync_github_accounts.py, which is deployed apart from this
+# module and cannot import from it. What a person page takes for a repository
+# and what that program searches must be the same repositories, and
+# tests/test_github_accounts.py fails when the copies drift. The lookbehind
+# keeps gist.github.com and look-alike hosts out.
+GITHUB_REPOSITORY = re.compile(
+    r'(?<![\w.-])(?:www\.)?github\.com[/:]([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9_.-]+)',
+    re.IGNORECASE)
+# First path segments of github.com that are pages of the site, not accounts.
+GITHUB_NOT_ACCOUNTS = {'about', 'apps', 'collections', 'customer-stories', 'enterprise',
+                       'events', 'explore', 'features', 'issues', 'join', 'login',
+                       'marketplace', 'new', 'notifications', 'organizations', 'orgs',
+                       'pricing', 'pulls', 'readme', 'search', 'security', 'settings', 'site',
+                       'sponsors', 'team', 'topics', 'trending'}
 # How tall the logos are drawn. They arrive at three different sizes and aspect
 # ratios, so height is fixed and width left to follow.
 PLATFORM_LOGO_PX = 44
@@ -3705,6 +3733,73 @@ def deposit_logos(counts, px=25, orcid=None, exclude=None):
     return out
 
 
+def github_login(orc):
+    ''' The GitHub account the roster holds for a person.
+
+        An empty login set by hand means "show no account", and comes back as
+        none - as does anything that is not shaped like a login, since it is
+        about to become a link.
+        Keyword arguments:
+          orc: a record from the orcid collection
+        Returns:
+          (login, source), both None when there is no account to show
+    '''
+    github = orc.get('github')
+    if not isinstance(github, dict):
+        return None, None
+    login = str(github.get('login') or '').strip()
+    if not GITHUB_LOGIN.match(login):
+        return None, None
+    return login, github.get('source')
+
+
+def github_repository(identifier):
+    ''' The GitHub repository a related identifier names
+        Keyword arguments:
+          identifier: a relatedIdentifier value
+        Returns:
+          "owner/repo" in lower case, or None
+    '''
+    match = GITHUB_REPOSITORY.search(str(identifier or ''))
+    if not match:
+        return None
+    owner, repo = match.group(1), match.group(2)
+    if repo.lower().endswith('.git'):
+        repo = repo[:-4]
+    repo = repo.rstrip('.')
+    if not repo or owner.lower() in GITHUB_NOT_ACCOUNTS:
+        return None
+    return f"{owner}/{repo}".lower()
+
+
+def github_repository_named(eid):
+    ''' Does a work this person is credited on name a GitHub repository?
+
+        Yes or no, and deliberately not how many. The repositories our works
+        name are the ones somebody archived a release of, which says little
+        about how much of a person's code is on GitHub - a count of them was
+        tried on the person page and read as a wildly wrong repository count.
+        Keyword arguments:
+          eid: employeeId
+        Returns:
+          True or False; False when the collection cannot be read
+    '''
+    if not eid:
+        return False
+    payload = {"jrc_author": eid,
+               "relatedIdentifiers.relatedIdentifier": {"$regex": "github\\.com",
+                                                        "$options": "i"}}
+    try:
+        rows = DB['dis'].dois.find(payload, {"relatedIdentifiers.relatedIdentifier": 1})
+        for row in rows:
+            for rel in row.get('relatedIdentifiers') or []:
+                if isinstance(rel, dict) and github_repository(rel.get('relatedIdentifier')):
+                    return True
+    except Exception:
+        return False
+    return False
+
+
 def person_platform_logos(orc):
     ''' Logos for the external platforms a person appears on.
 
@@ -3717,6 +3812,12 @@ def person_platform_logos(orc):
         nothing, and that still counts as being on figshare. protocols.io and
         Zenodo publish no account list, so for those two an absent logo means
         "nothing of theirs is in our collection", not "no account".
+
+        GitHub is asked about the account first, which is on the roster record
+        where sync_github_accounts.py puts it, and the logo links to it. Only
+        when there is none is the collection asked whether a work of theirs
+        names a repository there; the logo then stands unlinked. Nothing is
+        counted for GitHub - see github_repository_named().
         Keyword arguments:
           orc: a record from the orcid collection
         Returns:
@@ -3727,32 +3828,46 @@ def person_platform_logos(orc):
     orcid = str(orc.get('orcid') or '').strip()
     by_email, by_orcid = _figshare_account_index()
     account = by_email.get(email) or (by_orcid.get(orcid) if orcid else None)
+    github, github_source = github_login(orc)
     # The same counter /labs uses, asked about one person. Counting deposits
     # twice, two ways, is how the two pages would come to disagree.
     counts = platform_deposit_counts([eid] if eid else []).get(eid, {})
     shown = []
     for name, logo, query in PERSON_PLATFORMS:
         count = counts.get(name, 0) if query else 0
+        held, also = "account", None
         if name == 'ORCID':
-            has_account = bool(orcid)
+            has_account, held = bool(orcid), "iD"
         elif name == 'figshare':
             has_account = bool(account)
+        elif name == 'GitHub':
+            has_account = bool(github)
+            if github_source == 'repository':
+                # Said, because it is the one tie that is an inference: the
+                # account was not linked by the person, it was recognized among
+                # a repository's contributors by its profile name.
+                held = "account, matched by name"
+            if not has_account and github_repository_named(eid):
+                also = "repository named by their works"
         else:
             has_account = False
-        if not count and not has_account:
+        if not (count or has_account or also):
             continue
         # The tooltip says which of the two questions was answered, because an
         # account and a deposit are different claims.
         parts = []
         if has_account:
-            parts.append("iD" if name == 'ORCID' else "account")
+            parts.append(held)
         if count:
             parts.append(f"{count:,} deposit{'' if count == 1 else 's'}")
+        if also:
+            parts.append(also)
         # A real middle dot, not the entity: the whole tip is escaped on its way
         # into the title attribute, so an entity would arrive as "&middot;".
         tip = f"{name}: " + PLATFORM_TIP_SEP.join(parts)
         img = _platform_logo_img(name, logo, tip, PLATFORM_LOGO_PX)
-        link = PLATFORM_LINK.get(name, lambda **_k: None)(account=account, orcid=orcid) \
+        link = PLATFORM_LINK.get(name, lambda **_k: None)(account=account, orcid=orcid,
+                                                          github=github) \
             if has_account else None
         shown.append(f"<a href='{link}' target='_blank'>{img}</a>" if link else img)
     if not shown:
@@ -3768,7 +3883,8 @@ PLATFORM_LINK = {
     'ORCID': lambda orcid=None, **_k: f"{ORCID}{orcid}" if orcid else None,
     'figshare': lambda account=None, **_k: (
         f"https://janelia.figshare.com/authors/_/{account['user_id']}"
-        if account and account.get('user_id') else None)}
+        if account and account.get('user_id') else None),
+    'GitHub': lambda github=None, **_k: f"https://github.com/{github}" if github else None}
 
 
 def get_orcid_from_db(oid, use_eid=False, bare=False, show="full"):

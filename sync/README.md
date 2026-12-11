@@ -15,6 +15,7 @@
 | pull_figshare.py | Produce a list of figshare DOIs eligible for insertion | [Every morning](https://jenkins.int.janelia.org/view/DIS/job/DIS-sync-pull_figshare/) |
 | pull_oa.py | Produce a list of OA.Works DOIs eligible for insertion | [Every morning](https://jenkins.int.janelia.org/view/DIS/job/DIS-sync-pull_oa/) |
 | pull_protocolsio.py| Produce a list of protocols.io DOIs eligible for insertion | [Every morning](https://jenkins.int.janelia.org/view/DIS/job/DIS-sync-pull_protocolsio/) |
+| sync_github_accounts.py | Find the GitHub accounts of people in the orcid table and store them there; see [GitHub accounts](#github-accounts) | |
 | sync_pmid_to_dois.py | Add PubMed IDs to DOIs that don't have them | [Every morning](https://jenkins.int.janelia.org/view/DIS/job/DIS-sync-pmids/) |
 | sync_suporg_to_org_group.py | Sync organization structures to the org_group table | |
 | update_dois.py | Synchronize DOI information from Crossref/DataCite | [Every morning](https://jenkins.int.janelia.org/view/DIS/job/DIS-sync-dis-update_dois/) |
@@ -60,6 +61,7 @@ the "sandbox-220614" project space.
     - rest_services
 3. The following keys must be present in the run environment:
     - CONFIG_SERVER_URL: base URL for Configuration system
+    - GITHUB_TOKEN: GitHub token, for *sync_github_accounts.py* (public data only, so it needs no scopes)
     - PEOPLE_API_KEY: API key for HHMI People system
     - PROTOCOLS_API_TOKEN: API key for protocols.io
 4. The *config.ini* file must have the latest URL bases and suffixes for Crossref, DataCite, FigShare, and ORCID.
@@ -91,6 +93,35 @@ status. Results of a typical run are below:
     ORCIDs updated:                 657
     ORCIDs set to alumni:           0
 ```
+
+### GitHub accounts
+
+*sync_github_accounts.py* finds the GitHub account of each person in the orcid collection and stores it on their record, where a person page reads it for the GitHub logo under "Also on". An account is tied to a person in one of three ways, strongest first:
+
+| Source | What ties the account to the person |
+| ------ | ----------------------------------- |
+| orcid | Their public ORCID record links the GitHub profile |
+| profile | They contributed to a GitHub repository that a work in the dois collection names, and their GitHub profile shows an ORCID iD the orcid collection holds: one connected in the GitHub profile settings ("Display your ORCID iD"), or added as a social link |
+| repository | They contributed to such a repository, and their GitHub profile name matches exactly one of the people the repository's works credit (*jrc_author*) |
+
+The record gains one field:
+```
+    "github": {"login": "octocat", "source": "orcid", "found": "2026-12-10"}
+```
+For the profile and repository sources it also holds the repository the account was found in.
+
+The answer is worked out afresh on every run. An account that is no longer found is removed, but only when the route that found it ran to the end, so an outage at ORCID or GitHub removes nothing. Where the evidence points two ways (two accounts for one person, or one account for two people), nothing is stored and the case is reported. Only public repositories are read.
+
+GitHub's API does not carry an ORCID iD connected in the profile settings, so the program reads it from the profile page on github.com. It does so without the token, one page every 2.5 seconds, and only for a contributor whose profile name matches somebody in the orcid collection and whose social links show no iD. If github.com stops serving pages, the page reads end for that run and nothing found that way is removed.
+
+A fourth source, manual, is never written or changed by the program. Set it by hand in the orcid collection to pin an account, or to keep one off a person's page:
+```
+    "github": {"login": "octocat", "source": "manual"}
+    "github": {"login": "", "source": "manual"}
+```
+This is also how somebody reported with two accounts is settled: once one of them is set by hand, the program stops reporting the person as undecided.
+
+Nothing is written without `--write`. A summary email goes to the developer with `--test`, or with `--write` when something changed. A run makes about 1,000 requests to ORCID and 1,400 to GitHub's API, reads about 90 GitHub profile pages, and takes about ten minutes.
 
 ## DOIs
 
