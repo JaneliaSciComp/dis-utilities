@@ -16,6 +16,7 @@
 | pull_oa.py | Produce a list of OA.Works DOIs eligible for insertion | [Every morning](https://jenkins.int.janelia.org/view/DIS/job/DIS-sync-pull_oa/) |
 | pull_protocolsio.py| Produce a list of protocols.io DOIs eligible for insertion | [Every morning](https://jenkins.int.janelia.org/view/DIS/job/DIS-sync-pull_protocolsio/) |
 | sync_github_accounts.py | Find the GitHub accounts of people in the orcid table and store them there; see [GitHub accounts](#github-accounts) | |
+| sync_orcid_profiles.py | Copy the Scopus, Google Scholar and ResearchGate profiles people list on their ORCID record to the orcid table; see [Profiles listed on ORCID records](#profiles-listed-on-orcid-records) | |
 | sync_pmid_to_dois.py | Add PubMed IDs to DOIs that don't have them | [Every morning](https://jenkins.int.janelia.org/view/DIS/job/DIS-sync-pmids/) |
 | sync_suporg_to_org_group.py | Sync organization structures to the org_group table | |
 | update_dois.py | Synchronize DOI information from Crossref/DataCite | [Every morning](https://jenkins.int.janelia.org/view/DIS/job/DIS-sync-dis-update_dois/) |
@@ -122,6 +123,30 @@ A fourth source, manual, is never written or changed by the program. Set it by h
 This is also how somebody reported with two accounts is settled: once one of them is set by hand, the program stops reporting the person as undecided.
 
 Nothing is written without `--write`. A summary email goes to the developer with `--test`, or with `--write` when something changed. A run makes about 1,000 requests to ORCID and 1,400 to GitHub's API, reads about 90 GitHub profile pages, and takes about ten minutes.
+
+### Profiles listed on ORCID records
+
+*sync_orcid_profiles.py* copies three kinds of profile from each person's public ORCID record to their record in the orcid collection, where a person page reads them for the logos under "Also on":
+
+| Site | Where it is on the ORCID record | What is kept |
+| ---- | ------------------------------- | ------------ |
+| Scopus | Other IDs: a Scopus Author ID, which Scopus writes to the ORCID record itself once the person has signed in to both | The author ID |
+| Google Scholar | Websites & social links: a link to a profile (scholar.google.com/citations?user=...) | The user in the link |
+| ResearchGate | Websites & social links: a link to a profile (researchgate.net/profile/...) | The profile name in the link |
+
+The record gains one field, holding identifiers only and never a link as it was typed:
+```
+    "profiles": {"scopus": ["2000000002"], "google_scholar": ["abcDEF123_-x"], "researchgate": ["Jane-Doe-3"]}
+```
+A site the person does not list has no key, and somebody who lists none has no profiles field. Where a person lists more than one profile on a site (Scopus sometimes splits an author across two IDs), all are kept and the person page links the first.
+
+None of the three sites is asked anything: Google Scholar and ResearchGate have no API and bar reading their pages by program. The ORCID record is the person's own statement that the profile is theirs, and it is the only evidence used. A link to one of the sites that is not a profile (a search, a paper, a lab's page) is counted in the summary and not stored.
+
+Only what the ORCID record shows to everyone is read. Each entry on an ORCID record has its own visibility, and an identifier or link set to "Trusted parties" or "Only me" is not in the public record: its owner sees it when signed in, and this program does not. To have such a profile picked up, the person sets that entry's visibility to "Everyone".
+
+The ORCID record is the source, so there is no setting by hand: a profile that is no longer on the ORCID record is removed from the orcid collection on the next run, and to add or correct one a person edits their ORCID record. A record that ORCID could not be asked about is left as it is, so an outage removes nothing.
+
+Nothing is written without `--write`. A summary email goes to the developer with `--test`, or with `--write` when something changed. A run makes about 1,000 requests to ORCID and takes about a minute and a half. It needs no token.
 
 ## DOIs
 

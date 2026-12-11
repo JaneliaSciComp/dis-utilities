@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="ResearchGate">
+  <!-- A stand-in drawn for this page, not ResearchGate's own artwork: the letters are set in whatever serif the reader's system has. -->
+  <circle cx="32" cy="32" r="32" fill="#00ccbb"/>
+  <text x="13" y="45" font-family="Georgia, 'Times New Roman', serif" font-size="36" font-weight="700" fill="#fff">R</text>
+  <text x="38" y="31" font-family="Georgia, 'Times New Roman', serif" font-size="20" font-weight="700" fill="#fff">G</text>
+</svg>
