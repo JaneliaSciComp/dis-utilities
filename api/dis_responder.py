@@ -75,7 +75,7 @@ from dis_state import CVTERM, PROJECT
 # on the image. feat -> minor, everything else -> patch, in the same commit as
 # the change. Forgetting is survivable: ocbuild warns that the tag already
 # exists in the ImageStream rather than silently overwriting it.
-__version__ = "120.153.0"
+__version__ = "120.154.0"
 # Database
 DB = {}
 INSENSITIVE = Collation(locale='en', strength=CollationStrength.PRIMARY)
@@ -3551,7 +3551,10 @@ def janelia_tenure(orc):
 #                 show for somebody who has deposited nothing.
 #   protocols.io  credited on a protocol we hold. They publish no account list
 #                 and expose no ORCID, so an account alone is invisible to us.
-#   Zenodo        credited on a deposit. Zenodo has no account concept at all.
+#   Zenodo        credited on a deposit. Zenodo has no account concept at all,
+#                 and no author page either: the logo links to Zenodo's search
+#                 for the person's ORCID iD, and only when a deposit of theirs
+#                 carries the iD - see zenodo_orcid_search().
 #   GitHub        they hold an account the roster records (found by
 #                 sync/bin/sync_github_accounts.py), or a work they are
 #                 credited on names a repository there. No DOI prefix and no
@@ -3560,6 +3563,13 @@ def janelia_tenure(orc):
 #                 number beside the logo reads as the size of their presence
 #                 there. With no query it stays out of the deposit logos on
 #                 /labs and the platform reports.
+#   Google Scholar, ResearchGate, Scopus
+#                 they list the profile on their own ORCID record, which
+#                 sync/bin/sync_orcid_profiles.py copies to the roster record.
+#                 That is the whole of the evidence, and it is the person's
+#                 own: neither Google Scholar nor ResearchGate has an API, and
+#                 none of the three is asked anything. No query, so they stay
+#                 out of the deposit logos too.
 PERSON_PLATFORMS = (
     ('ORCID', 'orcid.png', None),
     # Both figshare prefixes: 10.25378 is janelia.figshare.com and 10.6084 is
@@ -3568,10 +3578,37 @@ PERSON_PLATFORMS = (
     ('protocols.io', 'protocols.png', {"doi": {"$regex": "^10.17504/"}}),
     ('Dryad', 'dryad.png', {"doi": {"$regex": "^10.5061/"}}),
     ('Zenodo', 'zenodo.png', {"doi": {"$regex": "^10.5281/"}}),
-    ('GitHub', 'github.svg', None))
+    ('GitHub', 'github.svg', None),
+    ('Google Scholar', 'google_scholar.svg', None),
+    ('ResearchGate', 'researchgate.svg', None),
+    ('Scopus', 'scopus.svg', None))
+# The profiles a person lists on their own ORCID record, which the roster
+# record holds as profiles: {key: [identifier, ...]}. Per platform: the key,
+# the shape of an identifier, and the link an identifier makes. The identifier
+# is checked against the shape before it goes into a link, for the reason
+# GITHUB_LOGIN is. The shapes are copies of SHAPE in sync_orcid_profiles.py,
+# which is deployed apart from this module, and tests/test_orcid_profiles.py
+# fails when they drift.
+PROFILE_SITES = {
+    'Google Scholar': ('google_scholar', re.compile(r'^[A-Za-z0-9_-]{12}$'),
+                       'https://scholar.google.com/citations?user={}'),
+    'ResearchGate': ('researchgate', re.compile(r'^[A-Za-z0-9_-]{1,100}$'),
+                     'https://www.researchgate.net/profile/{}'),
+    'Scopus': ('scopus', re.compile(r'^\d{5,15}$'),
+               'https://www.scopus.com/authid/detail.uri?authorId={}')}
+# Zenodo's search for the deposits that name an ORCID iD as a creator. It is
+# the nearest thing Zenodo has to an author page. The iD goes in quoted, and
+# the colon and quotes are written as escapes because the address is put in an
+# attribute.
+ZENODO_ORCID_SEARCH = ('https://zenodo.org/search?q='
+                       'metadata.creators.person_or_org.identifiers.identifier%3A%22{}%22')
+# An ORCID iD wherever it sits in a name identifier, which DataCite records
+# hold bare or as an orcid.org address. A whole iD only: not sixteen digits
+# out of a longer run.
+ORCID_IN_TEXT = re.compile(r'(?<!\d)\d{4}-\d{4}-\d{4}-\d{3}[\dX](?![\dX])', re.IGNORECASE)
 # A GitHub login, checked before it is put in a link: the roster field is
 # written by a sync program and by hand, and neither is a reason to trust it.
-GITHUB_LOGIN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}$')
+GITHUB_LOGIN =re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}$')
 # owner/repo in a related identifier ("https://github.com/owner/repo/tree/v1.0").
 # This pattern and the set under it are copies of REPOSITORY_URL and
 # NOT_ACCOUNTS in sync_github_accounts.py, which is deployed apart from this
@@ -3800,6 +3837,86 @@ def github_repository_named(eid):
     return False
 
 
+def person_profile(orc, name):
+    ''' The identifier of a person's profile on one of PROFILE_SITES.
+
+        Somebody may list more than one - Scopus splits an author across two
+        IDs often enough - and the first one their ORCID record lists is the
+        one linked.
+        Keyword arguments:
+          orc: a record from the orcid collection
+          name: platform name, a key of PROFILE_SITES
+        Returns:
+          The identifier, or None when the record holds none shaped like one
+    '''
+    key, shape, _ = PROFILE_SITES[name]
+    profiles = orc.get('profiles')
+    if not isinstance(profiles, dict):
+        return None
+    held = profiles.get(key)
+    for identifier in held if isinstance(held, list) else [held]:
+        identifier = str(identifier or '').strip()
+        if shape.match(identifier):
+            return identifier
+    return None
+
+
+def _creator_orcids(row):
+    ''' The ORCID iDs a DataCite record lists for its creators
+        Keyword arguments:
+          row: a record from the dois collection
+        Returns:
+          Set of iDs, in upper case
+    '''
+    found = set()
+    creators = row.get('creators')
+    for creator in creators if isinstance(creators, list) else []:
+        idents = creator.get('nameIdentifiers') if isinstance(creator, dict) else None
+        for ident in idents if isinstance(idents, list) else []:
+            value = ident.get('nameIdentifier') if isinstance(ident, dict) else None
+            match = ORCID_IN_TEXT.search(str(value or ''))
+            if match:
+                found.add(match.group(0).upper())
+    return found
+
+
+def zenodo_orcid_search(eid, orcid):
+    ''' The ORCID iD that Zenodo's search will find a person's deposits by.
+
+        Zenodo has no author page. Its search for a creator's ORCID iD is the
+        nearest thing, and it finds only the deposits whose depositor entered
+        the iD - about one in five of those we hold. A link to a search that
+        finds nothing is worse than no link, so the iD is given only when a
+        Zenodo deposit this person is credited on carries it, which is what
+        makes the search certain to find something.
+
+        What the search lists is Zenodo's answer and not ours: it can be fewer
+        deposits than the count beside the logo, and it can hold deposits that
+        are not in our collection.
+        Keyword arguments:
+          eid: employeeId
+          orcid: the ORCID iD on the person's roster record
+        Returns:
+          The iD, or None when there is nothing to link - including when the
+          collection cannot be read
+    '''
+    orcid = str(orcid or '').strip().upper()
+    if not eid or not ORCID_RE.match(orcid):
+        return None
+    zenodo = next(query for name, _, query in PERSON_PLATFORMS if name == 'Zenodo')
+    payload = {**zenodo, "jrc_author": eid,
+               "creators.nameIdentifiers.nameIdentifier": {"$regex": orcid, "$options": "i"}}
+    try:
+        rows = DB['dis'].dois.find(payload, {"creators.nameIdentifiers.nameIdentifier": 1})
+        # Looked at again here rather than taken from the query, whose pattern
+        # would also match the iD inside a longer run of digits.
+        if any(orcid in _creator_orcids(row) for row in rows):
+            return orcid
+    except Exception:
+        return None
+    return None
+
+
 def person_platform_logos(orc):
     ''' Logos for the external platforms a person appears on.
 
@@ -3818,6 +3935,15 @@ def person_platform_logos(orc):
         when there is none is the collection asked whether a work of theirs
         names a repository there; the logo then stands unlinked. Nothing is
         counted for GitHub - see github_repository_named().
+
+        Google Scholar, ResearchGate and Scopus show when the roster record
+        holds a profile there, copied from the person's ORCID record, and the
+        logo links to it.
+
+        Zenodo's logo links to Zenodo's search for the person's ORCID iD when
+        a deposit of theirs carries the iD, and stands unlinked otherwise - see
+        zenodo_orcid_search(). The tooltip says what the link is, since it is
+        a search and not a page of theirs.
         Keyword arguments:
           orc: a record from the orcid collection
         Returns:
@@ -3835,11 +3961,18 @@ def person_platform_logos(orc):
     shown = []
     for name, logo, query in PERSON_PLATFORMS:
         count = counts.get(name, 0) if query else 0
-        held, also = "account", None
+        held, also, profile, search = "account", None, None, None
         if name == 'ORCID':
             has_account, held = bool(orcid), "iD"
         elif name == 'figshare':
             has_account = bool(account)
+        elif name == 'Zenodo':
+            # Nothing to hold on Zenodo, so no account. The collection is asked
+            # about the iD only for somebody who has a deposit to find.
+            has_account = False
+            search = zenodo_orcid_search(eid, orcid) if count else None
+            if search:
+                also = "link searches Zenodo for their ORCID iD"
         elif name == 'GitHub':
             has_account = bool(github)
             if github_source == 'repository':
@@ -3849,6 +3982,9 @@ def person_platform_logos(orc):
                 held = "account, matched by name"
             if not has_account and github_repository_named(eid):
                 also = "repository named by their works"
+        elif name in PROFILE_SITES:
+            profile = person_profile(orc, name)
+            has_account, held = bool(profile), "profile"
         else:
             has_account = False
         if not (count or has_account or also):
@@ -3867,8 +4003,9 @@ def person_platform_logos(orc):
         tip = f"{name}: " + PLATFORM_TIP_SEP.join(parts)
         img = _platform_logo_img(name, logo, tip, PLATFORM_LOGO_PX)
         link = PLATFORM_LINK.get(name, lambda **_k: None)(account=account, orcid=orcid,
-                                                          github=github) \
-            if has_account else None
+                                                          github=github, profile=profile,
+                                                          search=search) \
+            if has_account or search else None
         shown.append(f"<a href='{link}' target='_blank'>{img}</a>" if link else img)
     if not shown:
         return ""
@@ -3884,7 +4021,15 @@ PLATFORM_LINK = {
     'figshare': lambda account=None, **_k: (
         f"https://janelia.figshare.com/authors/_/{account['user_id']}"
         if account and account.get('user_id') else None),
-    'GitHub': lambda github=None, **_k: f"https://github.com/{github}" if github else None}
+    'GitHub': lambda github=None, **_k: f"https://github.com/{github}" if github else None,
+    # Not a profile: Zenodo's search for the iD, which zenodo_orcid_search()
+    # gives only when the search will find something.
+    'Zenodo': lambda search=None, **_k: ZENODO_ORCID_SEARCH.format(search) if search else None,
+    # One link maker per profile site, from its address in PROFILE_SITES. The
+    # address is bound as a default so that each keeps its own.
+    **{name: (lambda profile=None, _address=site[2], **_k:
+              _address.format(profile) if profile else None)
+       for name, site in PROFILE_SITES.items()}}
 
 
 def get_orcid_from_db(oid, use_eid=False, bare=False, show="full"):

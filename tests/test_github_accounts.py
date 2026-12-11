@@ -28,9 +28,11 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'sync' / 'bin' / 'sync_github_accounts.py'
 PAGE = ROOT / 'api' / 'dis_responder.py'
 PAGE_FUNCTIONS = {'_platform_logo_img', 'deposit_logos', 'github_login', 'github_repository',
-                  'github_repository_named', 'person_platform_logos'}
+                  'github_repository_named', 'person_profile', 'person_platform_logos',
+                  '_creator_orcids', 'zenodo_orcid_search'}
 PAGE_NAMES = {'PERSON_PLATFORMS', 'PLATFORM_LOGO_PX', 'PLATFORM_TIP_SEP', 'PLATFORM_LINK',
-              'GITHUB_LOGIN', 'GITHUB_REPOSITORY', 'GITHUB_NOT_ACCOUNTS'}
+              'GITHUB_LOGIN', 'GITHUB_REPOSITORY', 'GITHUB_NOT_ACCOUNTS', 'PROFILE_SITES',
+              'ORCID_RE', 'ORCID_IN_TEXT', 'ZENODO_ORCID_SEARCH'}
 
 
 class QuietLogger:
@@ -95,19 +97,25 @@ class FakeRoster:
 
 class FakeDois:
     ''' The dois collection: find by credited author, or every work that names
-        a GitHub repository.
+        a GitHub repository. A pattern for the DOI is honored too; any other
+        condition is left to the code under test, which looks again at what
+        it is given. Every query is kept.
     '''
 
     def __init__(self, docs, broken=False):
         self.docs = docs
         self.broken = broken
+        self.queries = []
 
     def find(self, query, _proj=None):
+        self.queries.append(query)
         if self.broken:
             raise RuntimeError("no database")
         eid = query.get('jrc_author')
+        doi = (query.get('doi') or {}).get('$regex')
         return [doc for doc in self.docs
-                if not isinstance(eid, str) or eid in (doc.get('jrc_author') or [])]
+                if (not isinstance(eid, str) or eid in (doc.get('jrc_author') or []))
+                and (not doi or re.search(doi, doc.get('doi') or ''))]
 
 
 @pytest.fixture(name='gh')
