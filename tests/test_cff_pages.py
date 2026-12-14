@@ -1,5 +1,6 @@
 ''' Page-level tests for the CITATION.cff builder: /cff, /cff_update and
-    /cff_token_status.
+    /cff_token_status. tests/test_cff_token_kept.py has those for a GitHub token that
+    is remembered.
 
     tests/test_dis_cff.py covers the file logic in api/dis_cff.py. These drive the
     pages themselves through Flask's test client: what a page shows and where, that
@@ -14,12 +15,17 @@
     dis_cff and dis_html. GitHub, Zenodo, the DOI registrars and the DIS roster are
     faked: nothing is sent anywhere.
 
+    A GitHub token that is remembered goes out as a cookie: encrypted for the person
+    who is signed in, whom a test can change (Site.person) to be someone else at the
+    same browser.
+
     These read a page as text. What only a browser can show (a press on a button
     that is lost because the page moved, a field a password manager mistakes for a
     sign-in) is checked by tests/browser/cff_probe.py, which is run by hand.
 '''
 
 import ast
+import base64
 import copy
 import html
 import json
@@ -36,10 +42,13 @@ import pytest
 # without them skips this file instead of failing to collect.
 flask = pytest.importorskip('flask')
 yaml = pytest.importorskip('yaml')
-for _needed in ('jsonschema', 'dateutil', 'requests'):
+for _needed in ('jsonschema', 'dateutil', 'requests', 'cryptography'):
     pytest.importorskip(_needed)
 
 # pylint: disable=wrong-import-position
+from cryptography.fernet import Fernet, InvalidToken             # noqa: E402
+from cryptography.hazmat.primitives import hashes                # noqa: E402
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF         # noqa: E402
 from werkzeug.datastructures import MultiDict       # noqa: E402
 
 import dis_cff                                       # noqa: E402
@@ -92,6 +101,7 @@ EVIL_ESCAPED = '&lt;script&gt;alert`1`&lt;/script&gt; Evil'
 ASK_OWN = ('it is private. For a private repository, enter a GitHub token of your own '
            'that can read it')
 FORM = "id='cff_form'"
+SESSION_SECRET = 'a session secret ' + 'for these tests only'
 
 
 def _repo(name, **more):
@@ -193,6 +203,9 @@ class Site:
         talk to. A test changes the world through these attributes. '''
     def __init__(self):
         self.client = None
+        self.names = {}              # the page code's own names, as it runs
+        # Who is signed in: the roster record a remembered token is encrypted for
+        self.person = {'_id': 'roster-record-1'}
         self.github = copy.deepcopy(GITHUB)
         self.files = dict(FILES)
         self.zenodo = {4242: dict(ZENODO_FOUND)}    # GitHub repository id -> what Zenodo holds
@@ -325,6 +338,8 @@ def make_site(monkeypatch, **stand_ins):
     namespace = {
         # what dis_responder imports
         'request': flask.request, 'make_response': flask.make_response,
+        'g': flask.g, 'after_this_request': flask.after_this_request, 'base64': base64,
+        'Fernet': Fernet, 'InvalidToken': InvalidToken, 'hashes': hashes, 'HKDF': HKDF,
         'jsonify': flask.jsonify, 'escape': html.escape, 'quote': quote, 'json': json,
         'os': os, 're': re, 'dis_cff': dis_cff, 'safe': dis_html.safe, 'cell': dis_html.cell,
         'render_table': dis_html.render_table, 'callout': dis_html.callout,
@@ -333,13 +348,18 @@ def make_site(monkeypatch, **stand_ins):
         'app': flask.Flask(__name__), 'DB': {'dis': database},
         'DL': types.SimpleNamespace(is_datacite=lambda doi: False),
         'restricted': lambda arg=None: arg if callable(arg) else (lambda func: func),
+        'current_user': lambda: world.person,
         'endpoint_access': lambda: None,
         'generate_navbar': lambda active: f'[nav:{active}]',
         'render_template': lambda name, **kw: kw.get('navbar', '') + (kw.get('html') or ''),
     }
     namespace.update(stand_ins)
+    # What signs the session cookie on the real site. A remembered token's key is made
+    # from it, so without one nothing can be remembered.
+    namespace['app'].secret_key = namespace['app'].secret_key or SESSION_SECRET
     exec(BUILDER, namespace)                              # pylint: disable=exec-used
     world.client = namespace['app'].test_client()
+    world.names = namespace
     return world
 
 
@@ -397,9 +417,11 @@ def github_button(page):
 def test_the_builder_is_found_in_dis_responder(site):
     assert {'cff_builder', 'cff_update', 'cff_token_status', 'cff_main_html',
             'cff_form_values', 'cff_selection_html', 'CFF_TOKEN_FIELD',
-            'CFF_TOKEN_CHECK_JS'} <= BUILDER_NAMES
+            'CFF_TOKEN_CHECK_JS', 'cff_token_keep', 'cff_token_forget', 'cff_form_token',
+            'CFF_KEPT_COOKIE'} <= BUILDER_NAMES
     rules = {rule.rule for rule in site.client.application.url_map.iter_rules()}
-    assert {'/cff', '/cff_update', '/cff_token_status'} <= rules
+    assert {'/cff', '/cff_update', '/cff_token_status', '/cff_token_keep',
+            '/cff_token_forget'} <= rules
 
 
 # ---- the main page -----------------------------------------------------------
@@ -959,7 +981,8 @@ def test_update_output_is_escaped(site):
 
 
 @pytest.mark.parametrize('url', ['/cff_update', '/cff_update?fetch=1&repo=o/full',
-                                 '/cff_token_status'])
+                                 '/cff_token_status', '/cff_token_keep',
+                                 '/cff_token_forget'])
 def test_what_can_carry_a_token_is_post_only(site, url):
     assert site.client.get(url).status_code == 405
 
@@ -1162,7 +1185,9 @@ def test_nothing_is_redrawn_while_a_button_is_being_pressed(site):
         assert 'document.addEventListener(kind, hold, true);' in page
         assert "button.addEventListener('pointerdown', hold)" not in page
         assert ("o.tok.addEventListener('input', function () {\n"
-                "    if (o.tok.value.trim()) { reserve(true); } else { clear(); }") in page
+                "    if (o.tok.value.trim()) { reserve(true); }\n"
+                "    else if (o.kept()) { check(false); }\n"
+                "    else { clear(); }") in page
 
 
 # ---- the token is a secret, but not a sign-in password -----------------------
@@ -1212,20 +1237,28 @@ def test_a_page_says_when_the_token_it_was_given_is_gone(site):
         line = re.search(r"<div id='cff_token_status'[^>]*>([^<]*)</div>", page)
         assert line.group(1).startswith(gone) and 'color:goldenrod' in line.group(0)
         assert 'tick Remember' in line.group(1) and USER_TOKEN not in page
-        # A token the browser has remembered is put back, and its check replaces the line
-        assert 'if (tok.value) { line.check(false); }' in page
+        # A token typed again is checked, and its check replaces the line
+        assert '} else if (kept || tok.value) { line.check(false); }' in page
     for page in (site.get('/cff'), site.get('/cff?token=' + USER_TOKEN),
                  site.update(repo='o/full'), site.post('/cff', {'repo': 'o/missing'})):
         line = re.search(r"<div id='cff_token_status'[^>]*>([^<]*)</div>", page)
         assert line.group(1) == '' and 'goldenrod' not in line.group(0)
 
 
-def test_a_page_that_comes_back_fills_a_remembered_token_in_the_browser(site):
-    # The field comes back empty, so the browser puts a remembered token in it again
+def test_no_page_keeps_a_token_in_the_browsers_storage(site):
+    # A remembered token used to sit in the browser's storage just as it was typed:
+    # any script on the site could read it, and it was filled in for whoever signed in
+    # on that browser next. The page put it back in the field from there.
     for page in (site.get('/cff'), site.update(repo='o/full', token=USER_TOKEN)):
         script = page.split("id='cff_token'")[1]
-        assert "var KEY = 'dis_cff_github_token'" in script
-        assert 'if (saved && !tok.value) { tok.value = saved; rem.checked = true; }' in script
+        assert 'localStorage.setItem' not in page and 'sessionStorage' not in page
+        assert 'tok.value = saved' not in script
+        # One an earlier page left there is handed over to be remembered as tokens now
+        # are (tests/test_cff_token_kept.py), and taken out
+        assert "var OLD = 'dis_cff_github_token'" in script
+        assert "post('/cff_token_keep', {token: legacy})" in script
+        assert 'dropOld();     // remembered the new way' in script
+        assert 'localStorage.removeItem(OLD)' in script
 
 
 # ---- private repositories ----------------------------------------------------

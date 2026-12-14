@@ -2,6 +2,7 @@ Flask==3.0.3
 Flask-Cors
 apispec>=6.0
 pyOpenSSL
+cryptography
 gunicorn==27.0.1
 mysqlclient==2.1.1
 pandas

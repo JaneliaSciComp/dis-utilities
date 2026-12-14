@@ -288,3 +288,13 @@ def test_signing_out_is_a_post():
     assert "<form method='post' action='{escape(url_for('logout'))}'" in SOURCE
     assert "href='{escape(url_for('logout'))}'" not in SOURCE
     assert re.search(r"href=['\"]/logout", SOURCE) is None
+
+
+def test_signing_out_forgets_a_remembered_github_token():
+    # The CITATION.cff builder remembers a GitHub token in a cookie that only the
+    # sign-in it was kept for can use (tests/test_cff_token_kept.py). It goes when
+    # that sign-in ends, with the attributes it was set with, or the browser keeps it.
+    body = _body('logout')
+    assert 'resp.delete_cookie(CFF_KEPT_COOKIE, **CFF_KEPT_HOW)' in body
+    assert body.index('session.pop(') < body.index('delete_cookie(') < body.index('return resp')
+    assert "CFF_KEPT_HOW = {'path': '/', 'httponly': True, 'samesite': 'Lax'," in SOURCE
