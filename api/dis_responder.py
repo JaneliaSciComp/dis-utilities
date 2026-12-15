@@ -79,7 +79,7 @@ from dis_state import CVTERM, PROJECT
 # on the image. feat -> minor, everything else -> patch, in the same commit as
 # the change. Forgetting is survivable: ocbuild warns that the tag already
 # exists in the ImageStream rather than silently overwriting it.
-__version__ = "120.156.0"
+__version__ = "120.157.0"
 # Database
 DB = {}
 INSENSITIVE = Collation(locale='en', strength=CollationStrength.PRIMARY)
@@ -26934,8 +26934,9 @@ def cff_update():
 # My bibliography (/bibliography): the signed-in person's works as a list in a citation
 # style. The list is formatted here, from the records DIS holds (dis_bibliography): no
 # DOI registrar is asked, so a hundred works cost one database query and no waiting on
-# anybody's rate limit. Every name of this page starts bib_ or BIB_, and
-# tests/test_bibliography_pages.py takes exactly those.
+# anybody's rate limit. The one exception is "Include non-Janelia research" (see
+# BIB_DOI_SHAPE below), and only when its box is ticked. Every name of this page starts
+# bib_ or BIB_, and tests/test_bibliography_pages.py takes exactly those.
 
 # A style only this page has: the DOI registrars cannot be asked for it by this name,
 # so the Copy citation button on a DOI's page does not offer it
@@ -26951,6 +26952,63 @@ BIB_WORKS = (('journal', 'Journal articles and preprints'), ('all', 'All works')
 # costs its worker. A few people have more than two thousand works on file (data sets,
 # mostly); nearly everyone else never sees a second page.
 BIB_MOST = 1000
+
+# "Include non-Janelia research" adds the works on the person's public ORCID record that
+# are not among the works on file for them: research from before or outside Janelia,
+# mostly. An ORCID record gives a work's title and DOI and not its authors, and DIS holds
+# no record for these DOIs, so each is asked of its registrar: Crossref first, a bundle of
+# DOIs to a request, and DataCite for what Crossref does not have. The records come back
+# in the shape the dois collection holds them in, so they are chosen and formatted as
+# the works on file are. Nothing is written to the database.
+
+# A DOI that can go into a registrar's query as it stands: no white space, and none of
+# the characters that end a value in Crossref's filter (,) or in DataCite's query (" \)
+BIB_DOI_SHAPE = re.compile(r'^10\.\d{4,9}/[^\s",\\]+$')
+# What an ORCID record may write in front of a DOI
+BIB_DOI_LEAD = re.compile(r'^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)', re.IGNORECASE)
+BIB_CROSSREF = 'https://api.crossref.org/works'
+BIB_DATACITE = 'https://api.datacite.org/dois'
+# The most DOIs in one request, and the most characters of them: a DOI from the 1990s
+# can run to seventy characters, and an address has to stay short enough to be accepted
+BIB_BUNDLE = 50
+BIB_BUNDLE_CHARS = 3000
+# Seconds from one answer of Crossref's to the next request. Crossref allows a caller
+# one request a second of this kind (its x-rate-limit headers say so), and answers 429
+# to one that comes sooner. Most people need a single request. BIB_CROSSREF_LAST holds
+# when this worker process last had an answer, for whichever page; another worker's
+# requests are not known here, which is what the tries are for.
+BIB_CROSSREF_GAP = 1.0
+BIB_CROSSREF_LAST = [0.0]
+# How often a request is tried when the registrar answers 429, and the seconds waited
+# before the next try when it does not say how long. Crossref does not say, and answers
+# again a second or so later.
+BIB_TRIES = 3
+BIB_SLOW_DOWN = 1.5
+# The most DOIs asked of the registrars for one page, the most seconds one request may
+# take, and the most seconds all of it may take, reading the ORCID record included: the
+# page has to be on its way well inside gunicorn's 30 seconds. What is left over is said
+# on the page, and is asked for the next time the list is shown.
+BIB_ASK_MOST = 500
+BIB_ASK_TIMEOUT = 8
+BIB_ASK_SECONDS = 18
+# A registrar's record is kept by each worker process on its own, because a list is
+# asked for again each time a choice on the form is changed: for an hour, or for ten
+# minutes when no registrar knew the DOI. BIB_KEPT is DOI -> (record or None, when).
+BIB_KEEP = 3600
+BIB_KEEP_UNKNOWN = 600
+BIB_KEPT_MOST = 5000
+BIB_KEPT = {}
+# What is kept of a registrar's record: what a style prints and what the form's choices
+# test. A Crossref record carries its whole reference list besides.
+BIB_CROSSREF_KEYS = ('DOI', 'type', 'subtype', 'title', 'author', 'editor', 'container-title',
+                     'short-container-title', 'volume', 'issue', 'page', 'article-number',
+                     'publisher', 'publisher-location', 'institution', 'issued', 'published',
+                     'published-print', 'published-online', 'posted', 'created', 'language',
+                     'event', 'relation')
+BIB_DATACITE_KEYS = ('types', 'titles', 'creators', 'dates', 'publicationYear', 'publisher',
+                     'container', 'version', 'registered')
+# The most DOIs a warning names one by one
+BIB_NAMED_MOST = 20
 
 # Copy puts the list on the clipboard twice: as HTML, which keeps the italics a style
 # asks for when it is pasted into a document, and as text for where it is pasted into a
@@ -27023,9 +27081,10 @@ def bib_form_values(src):
           src: request.args
         Returns:
           dict: style (a key of BIB_STYLES), works (a key of BIB_WORKS), noversions
-                (bool), asked (bool: the form was sent, so a list is wanted) and first
-                (int: which work a long list is shown from, counting from 1; the form
-                does not send it, the links under a long list do)
+                (bool), outside (bool: the works on the person's ORCID record are
+                wanted too), asked (bool: the form was sent, so a list is wanted) and
+                first (int: which work a long list is shown from, counting from 1; the
+                form does not send it, the links under a long list do)
     '''
     asked = src.get('go') == '1'
     style, works = src.get('style'), src.get('works')
@@ -27038,6 +27097,8 @@ def bib_form_values(src):
             # A box that is not ticked sends nothing, and so does a first visit. Only a
             # form that was sent can say the box was cleared; until then it is ticked.
             'noversions': src.get('noversions') == '1' if asked else True,
+            # This box starts cleared, so the same holds the other way about
+            'outside': asked and src.get('outside') == '1',
             'asked': asked, 'first': first}
 
 
@@ -27051,11 +27112,13 @@ def bib_address(values, first=1):
     '''
     return (f"/bibliography?go=1&style={values['style']}&works={values['works']}"
             + ('&noversions=1' if values['noversions'] else '')
+            + ('&outside=1' if values['outside'] else '')
             + (f"&from={first}" if first > 1 else ''))
 
 
 def bib_form_html(values):
-    ''' The form: a style, which works, and whether versions are left out
+    ''' The form: a style, which works, whether versions are left out, and whether the
+        works on the person's ORCID record are added
         Keyword arguments:
           values: bib_form_values output
         Returns:
@@ -27081,9 +27144,18 @@ def bib_form_html(values):
             "id='noversions' name='noversions' value='1'"
             f"{' checked' if values['noversions'] else ''}><label class='form-check-label' "
             "for='noversions'>Exclude versions</label></div>"
-            f"<div style='{CFF_HINT}; margin-bottom:14px'>A version has a DOI of its own "
+            f"<div style='{CFF_HINT}; margin-bottom:10px'>A version has a DOI of its own "
             "beside the DOI of the work it is a version of: the numbered versions of an "
             "eLife article, or the .v1 and .v2 of a figshare item.</div>"
+            "<div class='form-check'><input class='form-check-input' type='checkbox' "
+            "id='outside' name='outside' value='1'"
+            f"{' checked' if values['outside'] else ''}><label class='form-check-label' "
+            "for='outside'>Include non-Janelia research</label></div>"
+            f"<div style='{CFF_HINT}; margin-bottom:14px; max-width:720px'>Adds the works "
+            "on your public ORCID record that are not on file here: research from before "
+            "or outside Janelia, mostly. Each is looked up at Crossref or DataCite by its "
+            "DOI, which takes a moment. A work with no DOI is not added, and neither is "
+            "one your ORCID record does not show to everyone.</div>"
             "<button type='submit' id='bib_show' class='btn btn-primary'>"
             "Show my bibliography</button></form>")
 
@@ -27129,10 +27201,324 @@ def bib_works(orc):
     return list(seen.values())
 
 
+def bib_doi(text):
+    ''' A DOI as the dois collection writes one
+        Keyword arguments:
+          text: a DOI as an ORCID record gives it
+        Returns:
+          The DOI in lower case, or '' for text that is not one a registrar can be
+          asked about (BIB_DOI_SHAPE)
+    '''
+    doi = BIB_DOI_LEAD.sub('', str(text or '').strip()).lower()
+    return doi if BIB_DOI_SHAPE.match(doi) else ''
+
+
+def bib_orcid_works(oid, timeout):
+    ''' The works on a person's public ORCID record, by their DOIs. ORCID puts the
+        entries for one work together, so a work can have more than one DOI. What a
+        record does not show to everyone is not in it: DIS reads it as anybody can.
+        Keyword arguments:
+          oid: ORCID iD
+          timeout: seconds to wait for ORCID
+        Returns:
+          (a list of DOIs for each work that has one: the work's own first, then those
+           of a work it is a version of; the number of works with no DOI)
+    '''
+    oid = str(oid or '').strip().upper()
+    if not ORCID_RE.match(oid):
+        return [], 0
+    groups = JRC.call_orcid(oid, timeout=timeout)
+    for key in ('activities-summary', 'works', 'group'):
+        groups = groups.get(key) if isinstance(groups, dict) else None
+    works, bare = [], 0
+    for group in groups if isinstance(groups, list) else []:
+        idents = group.get('external-ids') if isinstance(group, dict) else None
+        idents = idents.get('external-id') if isinstance(idents, dict) else None
+        own, parent = [], []
+        for ident in idents if isinstance(idents, list) else []:
+            if not isinstance(ident, dict) \
+               or str(ident.get('external-id-type')).lower() != 'doi':
+                continue
+            normal = ident.get('external-id-normalized')
+            doi = bib_doi((normal.get('value') if isinstance(normal, dict) else None)
+                          or ident.get('external-id-value'))
+            # The DOI of a book a chapter is part of is not the chapter's
+            kind = str(ident.get('external-id-relationship') or 'self').lower()
+            if doi and kind == 'self':
+                own.append(doi)
+            elif doi and kind == 'version-of':
+                parent.append(doi)
+        if own or parent:
+            works.append(own + parent)
+        else:
+            bare += 1
+    return works, bare
+
+
+def bib_bundles(dois):
+    ''' DOIs a bundle at a time: as many as go into one request to a registrar
+        Keyword arguments:
+          dois: list of DOIs
+        Returns:
+          Generator of lists of DOIs
+    '''
+    bundle, size = [], 0
+    for doi in dois:
+        if bundle and (len(bundle) >= BIB_BUNDLE or size + len(doi) > BIB_BUNDLE_CHARS):
+            yield bundle
+            bundle, size = [], 0
+        bundle.append(doi)
+        size += len(doi)
+    if bundle:
+        yield bundle
+
+
+def bib_registrar_json(source, params, deadline):
+    ''' What a registrar answers, asked again when it says to slow down
+        Keyword arguments:
+          source: Crossref or DataCite
+          params: the request's query
+          deadline: when to stop asking (as time() counts)
+        Returns:
+          The answer (decoded JSON), or None when there is none to use: trouble at the
+          registrar, or no time left
+    '''
+    crossref = source == 'Crossref'
+    for attempt in range(1, BIB_TRIES + 1):
+        if crossref:
+            # No sooner after its last answer than Crossref allows, whichever page that
+            # answer was for
+            wait = min(BIB_CROSSREF_LAST[0] + BIB_CROSSREF_GAP, deadline) - time()
+            if wait > 0:
+                sleep(wait)
+        left = deadline - time()
+        if left < 1:
+            return None
+        try:
+            # _SOURCE_UA says who is asking, as Crossref asks its callers to
+            resp = requests.get(BIB_CROSSREF if crossref else BIB_DATACITE, params=params,
+                                headers=_SOURCE_UA, timeout=min(BIB_ASK_TIMEOUT, left))
+            if resp.status_code == 200:
+                return resp.json()
+            status, again = resp.status_code, resp.headers.get('Retry-After')
+        except Exception as err:
+            # The type alone: a message can carry the address, which is long
+            print(f"My bibliography: no answer from {source}: {type(err).__name__}")
+            return None
+        finally:
+            if crossref:
+                BIB_CROSSREF_LAST[0] = time()
+        if status != 429 or attempt == BIB_TRIES:
+            print(f"My bibliography: {source} answered {status}")
+            return None
+        try:
+            wait = float(again)
+        except (TypeError, ValueError):
+            wait = BIB_SLOW_DOWN
+        # Between one second and three, whatever the registrar says, and no longer
+        # than there is
+        wait = wait if 1.0 <= wait <= 3.0 else (3.0 if wait > 3.0 else 1.0)
+        sleep(max(min(wait, deadline - time()), 0))
+    return None
+
+
+def bib_when(rec):
+    ''' When a work a registrar was asked about came out: the date its entry prints,
+        so that the list reads newest first. The jrc_publishing_date of a work on file
+        is doi_common's, which for a Crossref record whose publication date has no day
+        takes the day the DOI was registered, and for an article from the years before
+        DOIs that can be a decade after it came out.
+        Keyword arguments:
+          rec: registrar's record
+        Returns:
+          Date as YYYY-MM-DD with 00 for a part the record does not give, or None
+    '''
+    try:
+        parts = dis_bibliography.csl_item(rec)['issued']['date-parts'][0]
+        parts = [int(part) for part in parts[:3]] + [0, 0]
+        return f"{parts[0]:04d}-{parts[1]:02d}-{parts[2]:02d}"
+    except Exception:
+        return None
+
+
+def bib_record(rec, keys, doi):
+    ''' A registrar's record as the dois collection would hold it, less what this page
+        has no use for
+        Keyword arguments:
+          rec: Crossref work or DataCite attributes
+          keys: BIB_CROSSREF_KEYS or BIB_DATACITE_KEYS
+          doi: its DOI in lower case
+        Returns:
+          dict
+    '''
+    kept = {key: rec[key] for key in keys if key in rec}
+    kept['doi'] = doi
+    kept['jrc_publishing_date'] = bib_when(kept)
+    return kept
+
+
+def bib_ask(source, dois, deadline):
+    ''' Ask one registrar for the records of DOIs, a bundle at a time
+        Keyword arguments:
+          source: Crossref or DataCite
+          dois: DOIs as bib_doi gives them
+          deadline: when to stop asking (as time() counts)
+        Returns:
+          (records by DOI, the DOIs the registrar does not have, the DOIs it gave no
+           answer about)
+    '''
+    crossref = source == 'Crossref'
+    found, absent, unasked = {}, [], []
+    for bundle in bib_bundles(dois):
+        if crossref:
+            params = {"filter": ','.join(f"doi:{doi}" for doi in bundle), "rows": len(bundle)}
+        else:
+            params = {"query": 'doi:(' + ' OR '.join(f'"{doi}"' for doi in bundle) + ')',
+                      "page[size]": len(bundle)}
+        answer = bib_registrar_json(source, params, deadline)
+        if crossref:
+            rows = answer.get('message') if isinstance(answer, dict) else None
+            rows = rows.get('items') if isinstance(rows, dict) else None
+        else:
+            rows = answer.get('data') if isinstance(answer, dict) else None
+        if not isinstance(rows, list):
+            unasked.extend(bundle)
+            continue
+        got = {}
+        for row in rows:
+            if not crossref:
+                row = row.get('attributes') if isinstance(row, dict) else None
+            if not isinstance(row, dict):
+                continue
+            doi = str(row.get('DOI' if crossref else 'doi') or '').lower()
+            # Only what was asked for, and once
+            if doi in bundle and doi not in got:
+                got[doi] = bib_record(row, BIB_CROSSREF_KEYS if crossref else BIB_DATACITE_KEYS,
+                                      doi)
+        found.update(got)
+        absent.extend(doi for doi in bundle if doi not in got)
+    return found, absent, unasked
+
+
+def bib_lookup(dois, deadline):
+    ''' The records of DOIs the dois collection does not hold: the ones this worker
+        has kept, and the rest from Crossref and then from DataCite
+        Keyword arguments:
+          dois: DOIs as bib_doi gives them
+          deadline: when to stop asking (as time() counts)
+        Returns:
+          (records by DOI, the DOIs neither registrar knows, the DOIs that were not
+           looked up: more than BIB_ASK_MOST of them, trouble at a registrar, or no
+           time left)
+    '''
+    now = time()
+    records, unknown, ask = {}, [], []
+    for doi in dois:
+        rec, when = BIB_KEPT.get(doi) or (None, None)
+        if when is None or now - when >= (BIB_KEEP if rec else BIB_KEEP_UNKNOWN):
+            ask.append(doi)
+        elif rec:
+            records[doi] = rec
+        else:
+            unknown.append(doi)
+    found, absent, unasked = bib_ask('Crossref', ask[:BIB_ASK_MOST], deadline)
+    more, nowhere, missed = bib_ask('DataCite', absent, deadline)
+    found.update(more)
+    if len(BIB_KEPT) + len(found) + len(nowhere) > BIB_KEPT_MOST:
+        # The older half goes. The copy is taken in one step, and a DOI another request
+        # has dropped meanwhile is passed over.
+        kept = sorted(list(BIB_KEPT.items()), key=lambda entry: entry[1][1])
+        for doi, _ in kept[:len(kept) // 2 + 1]:
+            BIB_KEPT.pop(doi, None)
+    now = time()
+    for doi, rec in found.items():
+        BIB_KEPT[doi] = (rec, now)
+    for doi in nowhere:
+        BIB_KEPT[doi] = (None, now)
+    records.update(found)
+    return records, unknown + nowhere, ask[BIB_ASK_MOST:] + unasked + missed
+
+
+def bib_outside(orc, rows):
+    ''' The works on the person's public ORCID record that are not among the works on
+        file for them
+        Keyword arguments:
+          orc: roster record from bib_person
+          rows: bib_works output
+        Returns:
+          (records, one per work: the dois collection's where it holds the DOI, a
+           registrar's where it does not;
+           dict of what there is to say: read (bool: the ORCID record was read), bare
+           (how many of its works have no DOI), unknown (the DOIs neither registrar
+           knows), unasked (how many DOIs were not looked up) and fetched (the DOIs
+           whose record is a registrar's))
+    '''
+    deadline = time() + BIB_ASK_SECONDS
+    note = {'read': False, 'bare': 0, 'unknown': [], 'unasked': 0, 'fetched': set()}
+    try:
+        works, note['bare'] = bib_orcid_works(orc.get('orcid'), BIB_ASK_TIMEOUT)
+    except Exception as err:
+        # The type alone: the message carries the address, and the address the iD
+        print(f"My bibliography: the ORCID record was not read: {type(err).__name__}")
+        return [], note
+    note['read'] = True
+    have = {str(row.get('doi') or '').lower() for row in rows}
+    # A work on file under any of its DOIs is on file
+    wanted = list(dict.fromkeys(dois[0] for dois in works if not have.intersection(dois)))
+    if not wanted:
+        return [], note
+    # A work DIS holds without having tied it to this person is read from DIS
+    held = {row['doi']: row for row in DB['dis'].dois.find({"doi": {"$in": wanted}})}
+    records, note['unknown'], unasked = bib_lookup([doi for doi in wanted if doi not in held],
+                                                   deadline)
+    note['unasked'] = len(unasked)
+    note['fetched'] = set(records)
+    return list(held.values()) + list(records.values()), note
+
+
+def bib_outside_notes(note, added):
+    ''' What to say about the works looked for on the person's ORCID record
+        Keyword arguments:
+          note: bib_outside's dict
+          added: how many works it added
+        Returns:
+          HTML
+    '''
+    if not note['read']:
+        return callout("Your ORCID record could not be read just now, so only the works on "
+                       "file here are listed. Show the list again to try once more.", 'warning')
+    said = ''
+    count = note['unasked']
+    if count:
+        said += callout(f"{count:,} work{'' if count == 1 else 's'} on your ORCID record could "
+                        f"not be looked up just now and {'is' if count == 1 else 'are'} not "
+                        "listed. Show the list again to look "
+                        f"{'it' if count == 1 else 'them'} up.", 'warning')
+    count = len(note['unknown'])
+    if count:
+        named = note['unknown'][:BIB_NAMED_MOST]
+        if count > len(named):
+            named.append(f"and {count - len(named):,} more")
+        said += callout(f"{count:,} DOI{'' if count == 1 else 's'} on your ORCID record "
+                        f"{'is' if count == 1 else 'are'} not known to Crossref or DataCite, so "
+                        f"{'that work is' if count == 1 else 'those works are'} not listed",
+                        'warning', items=named)
+    count = note['bare']
+    if count:
+        said += callout(f"{count:,} work{'' if count == 1 else 's'} on your ORCID record "
+                        f"{'has' if count == 1 else 'have'} no DOI and "
+                        f"{'is' if count == 1 else 'are'} not listed: an entry is made from "
+                        "the record held for a work's DOI.", 'info')
+    if not said and not added:
+        said = callout("Your public ORCID record lists no works beyond those on file here.",
+                       'info')
+    return said
+
+
 def bib_select(rows, values):
     ''' The works the form asks for, newest first
         Keyword arguments:
-          rows: bib_works output
+          rows: bib_works output, and bib_outside's after it when that was asked for
           values: bib_form_values output
         Returns:
           list of records
@@ -27148,15 +27534,18 @@ def bib_select(rows, values):
     return picked
 
 
-def bib_result_html(entries, values, on_file, chosen, skipped=0):
+def bib_result_html(entries, values, on_file, chosen, skipped=0, from_orcid=0, fetched=()):
     ''' The list, and what takes it away
         Keyword arguments:
           entries: dis_bibliography.format_works output: the works shown
           values: bib_form_values output
-          on_file: how many works are on file for the person, before the form's choices
+          on_file: how many works were found for the person, before the form's choices
           chosen: how many of them the form's choices list
           skipped: how many of those come before the first one shown (a long list is
                    shown BIB_MOST at a time)
+          from_orcid: how many of the works chosen are there because the person's ORCID
+                      record lists them
+          fetched: the DOIs whose record is a registrar's: DIS has no page for them
         Returns:
           HTML
     '''
@@ -27180,8 +27569,14 @@ def bib_result_html(entries, values, on_file, chosen, skipped=0):
                  f"take the works shown. {' &middot; '.join(links)}</div>")
     else:
         said = f"{chosen:,} work{'' if chosen == 1 else 's'} in {label} style, newest first."
+    if from_orcid:
+        said += (f" Of these, {from_orcid:,} {'is' if from_orcid == 1 else 'are'} from your "
+                 "ORCID record.")
     left = on_file - chosen
-    if left:
+    if left and values['outside']:
+        said += (f" {left:,} more {'was' if left == 1 else 'were'} found for you and left "
+                 "out by the choices above.")
+    elif left:
         said += (f" {left:,} more {'is' if left == 1 else 'are'} on file for you and left "
                  "out by the choices above.")
     notice = ''
@@ -27193,13 +27588,22 @@ def bib_result_html(entries, values, on_file, chosen, skipped=0):
     # A style that numbers its entries gets a numbered list, which goes on from the
     # number of the last work before it
     tag, row, start = ('ol', 'li', f" start='{skipped + 1}'") if numbered else ('div', 'div', '')
-    rows = []
+    rows, marked = [], False
     for entry in entries:
         doi = escape(quote(str(entry['doi']), safe='/'))
         # Beside the entry and not in it: Copy takes the entry alone
         link = (f" <a class='bib-doi' href='/doiui/{doi}' title='This work in DIS'>"
                 "<span class='fa-solid fa-up-right-from-square' aria-hidden='true'></span>"
                 "<span class='sr-only'>This work in DIS</span></a>")
+        if entry['doi'] in fetched:
+            # DIS has no page for it: the ORCID mark says where it came from, and the
+            # link goes to the work itself
+            marked = True
+            link = (f" <a class='bib-doi' href='https://doi.org/{doi}' target='_blank' "
+                    "rel='noopener' title='From your ORCID record: this work at doi.org'>"
+                    "<img src='/static/images/ORCID-iD_icon_16x16.png' alt='' "
+                    "style='height:1.2em; vertical-align:-0.2em'><span class='sr-only'>From "
+                    "your ORCID record: this work at doi.org</span></a>")
         rows.append(f"<{row} class='bib-row'><span class='bib-entry'>{entry['html']}</span>"
                     f"{link}</{row}>")
     text = dis_bibliography.as_text(entries, numbered, skipped + 1)
@@ -27216,8 +27620,10 @@ def bib_result_html(entries, values, on_file, chosen, skipped=0):
             "italics when you paste into a document. Download saves the list as plain "
             "text. These are the works on <a href='/mypapers'>My publications</a>, found "
             "by your ORCID iD, your employee record or your name: read the list through "
-            "before you use it, because a work found by name alone can be a "
-            "namesake's.</div>" + pager
+            "before you use it, because a work found by name alone can be a namesake's."
+            + (" A work with the ORCID mark beside it is from your ORCID record and is "
+               "not held by DIS: the mark opens it at doi.org." if marked else '')
+            + "</div>" + pager
             + f"<{tag} id='bib_list' class='bib-list'{start}>{''.join(rows)}</{tag}>"
             + pager + f"<pre id='bib_text' hidden>{escape(text)}</pre>" + BIB_RESULT_JS)
 
@@ -27247,6 +27653,11 @@ def bib_show():
           type: string
         description: 1 to leave out version DOIs
       - in: query
+        name: outside
+        schema:
+          type: string
+        description: 1 to add the works on the person's public ORCID record that are not on file
+      - in: query
         name: go
         schema:
           type: string
@@ -27269,15 +27680,25 @@ def bib_show():
         if not orc:
             return bib_page(problem + form)
         rows = bib_works(orc)
-        picked = bib_select(rows, values)
+        extra, notes, fetched = [], '', ()
+        if values['outside']:
+            extra, note = bib_outside(orc, rows)
+            notes, fetched = bib_outside_notes(note, len(extra)), note['fetched']
+        found = rows + extra
+        picked = bib_select(found, values)
         if not picked:
-            if rows:
+            if extra:
+                empty = (f"None of the {len(found):,} work{'' if len(found) == 1 else 's'} "
+                         "found for you fits these choices.")
+            elif rows:
                 empty = (f"None of the {len(rows):,} work{'' if len(rows) == 1 else 's'} on "
                          "file for you fits these choices.")
             else:
                 empty = ("We have no works on file for you yet. If that looks wrong, email "
                          f"the Library at {LIBRARY}.")
-            return bib_page(form + callout(empty, 'info'))
+            return bib_page(form + notes + callout(empty, 'info'))
+        added = {row['doi'] for row in extra}
+        from_orcid = sum(1 for row in picked if row['doi'] in added)
         # A long list is shown BIB_MOST at a time, from a multiple of it: the first page
         # for an address that asks for a work past the end
         skipped = (values['first'] - 1) // BIB_MOST * BIB_MOST
@@ -27293,7 +27714,8 @@ def bib_show():
         print(f"My bibliography failed: {type(err).__name__}")
         return bib_page(callout('Unexpected error; it has been logged. Please try again.')
                         + form)
-    return bib_page(form + bib_result_html(entries, values, len(rows), len(picked), skipped))
+    return bib_page(form + notes + bib_result_html(entries, values, len(found), len(picked),
+                                                   skipped, from_orcid, fetched))
 
 
 # ******************************************************************************

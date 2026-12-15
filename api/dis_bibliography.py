@@ -5,7 +5,8 @@
     Nothing here asks a DOI registrar. Their formatters (doi_common.get_citation,
     behind the Copy citation button on a DOI's page) answer one DOI in one style per
     request and are rate limited, which suits one click and not a list of a hundred
-    works.
+    works. (My bibliography can add works DIS does not hold. It fetches their records
+    itself, a bundle at a time, and hands them over in the shape of a held record.)
 
     The formatting is done by citeproc-py with the Citation Style Language style
     files in api/csl. Each work is formatted on its own, as the registrars do it,
