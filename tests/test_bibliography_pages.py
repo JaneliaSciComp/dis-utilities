@@ -11,7 +11,10 @@
     named bib_* and constant named BIB_* is compiled as it stands, decorators
     included, with the few things of dis_responder's own that the page leans on
     (EXTRAS), and run against the real dis_bibliography, dis_html and doi_common.
-    The roster and the works are faked: nothing is read from a database.
+    The roster and the works are faked: nothing is read from a database. So are
+    ORCID, the two DOI registrars and the clock, for "Include non-Janelia research":
+    nothing here goes out to the network or waits. The tests of that choice are in
+    tests/test_bibliography_outside.py, which uses the Site of this file.
 '''
 
 import ast
@@ -40,8 +43,11 @@ import dis_html                                      # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 RESPONDER_PATH = ROOT / 'api' / 'dis_responder.py'
 # What the page uses of dis_responder's own, taken as it stands
-EXTRAS = ('CITATION_STYLE_LABELS', 'CFF_HINT', 'journal_or_preprint', 'merge_roster_records')
+EXTRAS = ('CITATION_STYLE_LABELS', 'CFF_HINT', 'ORCID_RE', 'journal_or_preprint',
+          'merge_roster_records')
 LIBRARY = 'library@example.org'
+# Who the page says is asking, when it asks a registrar (dis_responder's _SOURCE_UA)
+ASKING_AS = {'User-Agent': 'the page under test'}
 ME = '0000-0002-1825-0097'
 
 
@@ -117,6 +123,29 @@ class Roster:                                       # pylint: disable=too-few-pu
         return [rec for rec in self.world.roster if rec.get('orcid') == query.get('orcid')]
 
 
+class Dois:                                         # pylint: disable=too-few-public-methods
+    ''' DB.dis.dois, as far as the page reads it itself: by a list of DOIs '''
+    def __init__(self, world):
+        self.world = world
+
+    def find(self, query):
+        self.world.held_reads.append(query)
+        if self.world.held_trouble:
+            raise self.world.held_trouble           # pylint: disable=raising-bad-type
+        return [rec for rec in self.world.held if rec['doi'] in query['doi']['$in']]
+
+
+class Answer:                                       # pylint: disable=too-few-public-methods
+    ''' What a registrar sends back '''
+    def __init__(self, status, body=None, headers=None):
+        self.status_code, self.body, self.headers = status, body, headers or {}
+
+    def json(self):
+        if self.body is None:
+            raise ValueError('not JSON')
+        return self.body
+
+
 class Site:                                         # pylint: disable=too-many-instance-attributes
     ''' The page behind Flask's test client, and what it is given to work with. A test
         changes the world through these attributes. '''
@@ -131,12 +160,63 @@ class Site:                                         # pylint: disable=too-many-i
         self.roster_reads = []
         self.lookups = []               # (ORCID, employee ID) of each works lookup
         self.space = None               # the page code's own names (BIB_MOST, ...)
+        # For "Include non-Janelia research": the person's ORCID record (or what reading
+        # it raises), what DIS holds beyond the person's own works, and what each
+        # registrar has, by DOI
+        self.orcid_record = {}
+        self.orcid_reads = []           # (iD, timeout) of each read of an ORCID record
+        self.held = []
+        self.held_trouble = None
+        self.held_reads = []
+        self.crossref = {}
+        self.datacite = {}
+        # What a registrar answers before it answers properly: an Answer, or something
+        # to raise, taken one request at a time
+        self.first = {'Crossref': [], 'DataCite': []}
+        self.asked = []                 # (registrar, DOIs, headers, timeout) of each request
+        self.now = 1000.0               # the clock, which only sleep() and a request move
+        self.takes = 0.25               # seconds a request to a registrar takes
+        self.slept = []
 
     def get_dois_for_orcid(self, oid, orc):
         self.lookups.append((oid, orc.get('employeeId')))
         if self.trouble:
             raise self.trouble                      # pylint: disable=raising-bad-type
         return iter(self.works.get(orc.get('employeeId'), []))
+
+    def call_orcid(self, oid, timeout=10):
+        self.orcid_reads.append((oid, timeout))
+        if isinstance(self.orcid_record, Exception):
+            raise self.orcid_record                 # pylint: disable=raising-bad-type
+        return self.orcid_record
+
+    def sleep(self, seconds):
+        self.slept.append(round(seconds, 3))
+        self.now += seconds
+
+    def registrar(self, url, params=None, headers=None, timeout=None):
+        ''' requests.get, for the two addresses the page asks '''
+        name = {'https://api.crossref.org/works': 'Crossref',
+                'https://api.datacite.org/dois': 'DataCite'}[url]
+        if name == 'Crossref':
+            dois = [part[len('doi:'):] for part in params['filter'].split(',')]
+            size = params['rows']
+        else:
+            dois = re.findall(r'"([^"]+)"', params['query'])
+            size = params['page[size]']
+        assert size == len(dois)
+        self.asked.append((name, dois, headers, timeout))
+        self.now += self.takes
+        if self.first[name]:
+            answer = self.first[name].pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        if name == 'Crossref':
+            return Answer(200, {'message': {'items': [self.crossref[doi] for doi in dois
+                                                      if doi in self.crossref]}})
+        return Answer(200, {'data': [{'attributes': self.datacite[doi]} for doi in dois
+                                     if doi in self.datacite]})
 
     def get(self, url):
         return self.client.get(url).get_data(as_text=True)
@@ -155,9 +235,15 @@ def fixture_site():
         # what dis_responder imports
         'request': flask.request, 'make_response': flask.make_response,
         'escape': html.escape, 'quote': quote, 'callout': dis_html.callout,
-        'dis_bibliography': dis_bibliography, 'DL': DL, 'LIBRARY': LIBRARY,
+        'dis_bibliography': dis_bibliography, 'DL': DL, 'LIBRARY': LIBRARY, 're': re,
+        # what it imports and these tests stand in for: ORCID, the registrars, the clock
+        'JRC': types.SimpleNamespace(call_orcid=world.call_orcid),
+        'requests': types.SimpleNamespace(get=world.registrar),
+        'time': lambda: world.now, 'sleep': world.sleep,
         # what it defines elsewhere, stood in for
-        'app': flask.Flask(__name__), 'DB': {'dis': types.SimpleNamespace(orcid=Roster(world))},
+        '_SOURCE_UA': ASKING_AS,
+        'app': flask.Flask(__name__),
+        'DB': {'dis': types.SimpleNamespace(orcid=Roster(world), dois=Dois(world))},
         'restricted': lambda arg=None: arg if callable(arg) else (lambda func: func),
         'current_user': lambda: world.user,
         'get_dois_for_orcid': world.get_dois_for_orcid,

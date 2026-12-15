@@ -612,6 +612,9 @@ div.bib-list .bib-row {
 .bib-doi {
   font-size: 0.75em;
   margin-left: 4px;
+  /* The hanging indent of a row is handed down to the icon, which is a box of its
+     own: without this it is drawn two ems to the left, over the end of the entry. */
+  text-indent: 0;
   opacity: 0.6;
   user-select: none;
   -webkit-user-select: none;
