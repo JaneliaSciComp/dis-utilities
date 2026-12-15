@@ -46,11 +46,13 @@ jobs:
       # real libraries so CI tests what production runs. Both are public, so no
       # credentials are needed; requests and the rest arrive transitively.
       #
-      # The CITATION.cff tests (tests/test_dis_cff.py, tests/test_cff_pages.py)
+      # The CITATION.cff tests (tests/test_dis_cff.py, tests/test_cff_pages.py,
+      # tests/test_cff_token_kept.py)
       # need what api/dis_cff.py imports, and Flask to drive the builder's
       # pages. Without these four they skip rather than fail, so a run would
       # pass without having tested them. Flask is pinned as api/requirements.txt
-      # pins it.
+      # pins it. The page tests also need cryptography, which encrypts a
+      # remembered GitHub token, and skip without it in the same way.
       #
       # The My bibliography tests (tests/test_dis_bibliography.py,
       # tests/test_bibliography_pages.py) need citeproc-py, which formats the
@@ -64,7 +66,7 @@ jobs:
             "git+https://github.com/JaneliaSciComp/jrc_common.git" \
             "git+https://github.com/JaneliaSciComp/doi_common.git" \
             "Flask==3.0.3" PyYAML "jsonschema>=4" python-dateutil \
-            "citeproc-py==0.12.3"
+            "citeproc-py==0.12.3" cryptography
 
       - name: Report versions
         run: pip list

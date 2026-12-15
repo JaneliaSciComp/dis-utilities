@@ -2,6 +2,7 @@
     UI and REST API for Data and Information Services
 '''
 
+import base64
 import collections
 import copy
 from datetime import date, datetime, timedelta, timezone
@@ -31,8 +32,11 @@ import concurrent.futures
 import dateutil.parser
 import dateutil.tz
 import bson
-from flask import (Flask, g, make_response, render_template, request, jsonify, redirect,
-                   send_file, session, url_for)
+from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from flask import (Flask, after_this_request, g, make_response, render_template, request,
+                   jsonify, redirect, send_file, session, url_for)
 from functools import wraps
 from flask_cors import CORS
 from werkzeug.middleware.proxy_fix import ProxyFix
@@ -75,7 +79,7 @@ from dis_state import CVTERM, PROJECT
 # on the image. feat -> minor, everything else -> patch, in the same commit as
 # the change. Forgetting is survivable: ocbuild warns that the tag already
 # exists in the ImageStream rather than silently overwriting it.
-__version__ = "120.154.0"
+__version__ = "120.156.0"
 # Database
 DB = {}
 INSENSITIVE = Collation(locale='en', strength=CollationStrength.PRIMARY)
@@ -2248,7 +2252,11 @@ def logout():
     if request.method != 'POST':
         return redirect(url_for('profile'))
     session.pop(RESTRICTED_SESSION_KEY, None)
-    return redirect('/')
+    resp = redirect('/')
+    # A GitHub token remembered for the CITATION.cff builder was kept for this sign-in
+    # (see CFF_KEPT_COOKIE), and goes with it.
+    resp.delete_cookie(CFF_KEPT_COOKIE, **CFF_KEPT_HOW)
+    return resp
 
 
 # Environment variables holding a credential. Several are put into query
@@ -25805,8 +25813,148 @@ def cff_result_block(text, repo='', branch='', has_cff=None):
 CFF_TOKEN_FIELD = ("type='text' name='token' autocomplete='off' autocorrect='off' "
                    "autocapitalize='off' spellcheck='false' data-1p-ignore "
                    "data-lpignore='true' data-bwignore='true' data-form-type='other' "
-                   "placeholder='github_pat_...' "
                    "style='max-width:520px; -webkit-text-security:disc'")
+# What the empty token field says: what goes in it, or that it can stay empty
+CFF_TOKEN_ASK = 'github_pat_...'
+CFF_TOKEN_KEPT = 'A token is remembered: leave this empty to use it'
+
+# A GitHub token the user asked to have remembered. It used to sit in the browser's
+# storage just as it was typed, where any script on this site could read it, and where
+# it was filled in for whoever signed in to DIS on that browser next. It is now kept in
+# a cookie that no script can read (HttpOnly), encrypted under a key made from this
+# server's session secret and the signed-in person's roster record. So the browser
+# still holds the only copy and DIS stores nothing; but only this server can open that
+# copy, and only for the person who had it remembered: under anyone else's sign-in it
+# is no token at all. Signing out removes it, as do Forget and sending the form with
+# Remember unticked; a new session secret leaves every copy unreadable.
+CFF_KEPT_COOKIE = 'dis_cff_token'
+CFF_KEPT_AGE = 365 * 24 * 3600      # a year, after which the token is asked for again
+# Lax, as the session cookie is: sent when a link from elsewhere opens the page (which
+# then says, truthfully, that a token is remembered), never with a form another site
+# posts. The whole site, because the builder's addresses share no folder of their own.
+CFF_KEPT_HOW = {'path': '/', 'httponly': True, 'samesite': 'Lax',
+                'secure': app.config['SESSION_COOKIE_SECURE']}
+
+
+def cff_kept_key():
+    ''' The key a remembered GitHub token is encrypted under. There is one per person,
+        made from the session secret, so a copy opens under that person's sign-in and
+        no other; and none is stored, here or anywhere.
+        Returns:
+          Fernet, or None when nobody is signed in or there is no session secret
+    '''
+    person = current_user()
+    secret = app.secret_key
+    if not secret or not person or person.get('_id') is None:
+        return None
+    if isinstance(secret, str):
+        secret = secret.encode('utf-8')
+    # The label keeps this key apart from anything else made from the same secret
+    made = HKDF(algorithm=hashes.SHA256(), length=32, salt=None,
+                info=b'dis cff github token v1:' + str(person['_id']).encode('utf-8'))
+    return Fernet(base64.urlsafe_b64encode(made.derive(secret)))
+
+
+def cff_kept_cookie(sealed):
+    ''' Have this request's response set the remembered token's cookie, or remove it.
+        The last call of a request is the one that counts.
+        Keyword arguments:
+          sealed: the encrypted token, or None to remove the cookie
+    '''
+    first = 'cff_cookie' not in g
+    g.cff_cookie = sealed
+    if not first:
+        return
+
+    @after_this_request
+    def _send(resp):                    # pylint: disable=unused-variable
+        if g.cff_cookie:
+            resp.set_cookie(CFF_KEPT_COOKIE, g.cff_cookie, max_age=CFF_KEPT_AGE,
+                            **CFF_KEPT_HOW)
+        else:
+            resp.delete_cookie(CFF_KEPT_COOKIE, **CFF_KEPT_HOW)
+        return resp
+
+
+def cff_kept_token():
+    ''' The GitHub token remembered for the signed-in person: the request's cookie,
+        opened. A copy that does not open here (it was made for someone else, is over
+        a year old, was damaged, or the session secret has changed since) is of no use
+        to this sign-in and is removed.
+        Returns:
+          The token, or None
+    '''
+    if 'cff_kept' in g:
+        return g.cff_kept
+    g.cff_kept = None
+    sealed = request.cookies.get(CFF_KEPT_COOKIE)
+    if not sealed:
+        return None
+    key = cff_kept_key()
+    try:
+        if key:
+            opened = key.decrypt(sealed.encode('ascii'), ttl=CFF_KEPT_AGE)
+            g.cff_kept = dis_cff.valid_token(opened.decode('ascii'))
+    except (InvalidToken, ValueError, dis_cff.CffError):
+        pass
+    if not g.cff_kept:
+        cff_kept_cookie(None)
+    return g.cff_kept
+
+
+def cff_keep_token(token):
+    ''' Have a GitHub token remembered for the signed-in person: its encrypted copy
+        goes out as this response's cookie, in place of any that was there.
+        Keyword arguments:
+          token: the token as typed
+        Returns:
+          True if it is remembered; False (nothing changed) if it is not a token or
+          there is nothing to encrypt it with
+    '''
+    key = cff_kept_key()
+    try:
+        token = dis_cff.valid_token(token)
+    except dis_cff.CffError:
+        return False
+    if not key or not token:
+        return False
+    g.cff_kept = token
+    cff_kept_cookie(key.encrypt(token.encode('ascii')).decode('ascii'))
+    return True
+
+
+def cff_forget_token():
+    ''' Stop remembering a GitHub token: the cookie is removed, if there is one '''
+    g.cff_kept = None
+    if request.cookies.get(CFF_KEPT_COOKIE) or g.get('cff_cookie'):
+        cff_kept_cookie(None)
+
+
+def cff_form_token(form):
+    ''' The GitHub token a request acts with, and what is remembered once it has. A
+        token typed in the form comes first, then the remembered one. Remember decides
+        what is remembered afterwards: ticked, the token that was used; unticked,
+        nothing, so a remembered token is then used this one last time. A request with
+        no token field (a GET, or step two of a new file) changes nothing.
+        Keyword arguments:
+          form: request.form
+        Returns:
+          Tuple: the token ('' for none), and what the page says about it: had_token
+          (one was typed, used, and is not remembered), dropped (the remembered one
+          was used and is remembered no more) and kept (one is remembered now)
+    '''
+    typed = (form.get('token') or '').strip()
+    kept = cff_kept_token()
+    token = typed or kept or ''
+    if 'token' not in form:
+        return token, {'had_token': False, 'dropped': False, 'kept': bool(kept)}
+    if form.get('remember') != '1':
+        cff_forget_token()
+        return token, {'had_token': bool(typed), 'dropped': bool(kept) and not typed,
+                       'kept': False}
+    # A typed token that cannot be kept (it is not one) leaves what was remembered
+    now = bool(kept) if not typed else (cff_keep_token(typed) or bool(kept))
+    return token, {'had_token': bool(typed) and not now, 'dropped': False, 'kept': now}
 
 # The checker behind the two lines under the token field: whether GitHub accepts the
 # token, and whether the token can read the repository typed above it.
@@ -25817,7 +25965,9 @@ window.disCffRepoOk = window.disCffRepoOk || function (text) {
   // as when copied from the browser's address bar).
   return /^(?:(?:https?:\\/\\/(?:www\\.)?github\\.com[:\\/])[A-Za-z0-9][A-Za-z0-9._-]*\\/[A-Za-z0-9._-]+?(?:\\.git)?(?:[\\/?#]\\S*)?|[A-Za-z0-9][A-Za-z0-9._-]*\\/[A-Za-z0-9._-]+?(?:\\.git)?\\/?)$/.test(text);
 };
-// o: tok and repo (the two fields), status and access (the two lines under the token)
+// o: tok and repo (the two fields), status and access (the two lines under the token),
+// and kept (a function: whether a token is remembered for this sign-in, in which case
+// an empty field stands for that token and the lines are about it)
 window.disCffTokenLine = window.disCffTokenLine || function (o) {
   var asked = 0, timer = null, holdUntil = 0;
   // The token field is plain text that CSS hides (see CFF_TOKEN_FIELD). A browser that
@@ -25843,14 +25993,24 @@ window.disCffTokenLine = window.disCffTokenLine || function (o) {
   // answer arriving a moment later does not push the buttons down either.
   function reserve(on) { o.status.style.minHeight = o.access.style.minHeight = on ? '1.5em' : ''; }
   function show(d) {
-    if (!d.valid) { say(d.message || 'GitHub did not accept this token.', '#e74c3c'); sayAccess(''); return; }
+    // The server says when its answer is about the remembered token, not a typed one
+    var name = d.kept ? 'The remembered token' : 'Token';
+    if (!d.valid) {
+      say((d.kept ? 'The remembered token: ' : '')
+          + (d.message || 'GitHub did not accept this token.'), '#e74c3c');
+      sayAccess('');
+      return;
+    }
     var text, color;
     // "Valid", not "works": GitHub accepts it, which says nothing about what it can read.
-    if (!d.expires) { text = 'Token is valid; it has no expiry.'; }
-    else if (d.expires.days === null) { text = 'Token is valid; expires ' + d.expires.date + '.'; }
-    else if (d.expires.days < 0) { text = 'Token expired on ' + d.expires.date + '.'; color = '#e74c3c'; }
-    else {
-      text = 'Token is valid; expires ' + d.expires.date + ' (' + d.expires.days + ' day'
+    if (!d.expires) { text = name + ' is valid; it has no expiry.'; }
+    else if (d.expires.days === null) {
+      text = name + ' is valid; expires ' + d.expires.date + '.';
+    } else if (d.expires.days < 0) {
+      text = name + ' expired on ' + d.expires.date + '.';
+      color = '#e74c3c';
+    } else {
+      text = name + ' is valid; expires ' + d.expires.date + ' (' + d.expires.days + ' day'
            + (d.expires.days === 1 ? '' : 's') + ').';
       if (d.expires.days <= 14) { color = 'goldenrod'; }
     }
@@ -25881,8 +26041,13 @@ window.disCffTokenLine = window.disCffTokenLine || function (o) {
     var value = o.tok.value.trim();
     var mine = ++asked;  // only the newest answer is shown: the fields can change while one is on its way
     clearTimeout(timer);
-    if (!value) { paint(mine, function () { reserve(false); say(''); sayAccess(''); }); return; }
-    var sent = {token: value};
+    if (!value && !o.kept()) {
+      paint(mine, function () { reserve(false); say(''); sayAccess(''); });
+      return;
+    }
+    // With nothing typed the server checks the token it has remembered for this
+    // sign-in: the page cannot send that one, because it never holds it.
+    var sent = value ? {token: value} : {};
     var where = o.repo.value.trim();
     if (where && window.disCffRepoOk(where)) { sent.repo = where; }
     paint(mine, function () {
@@ -25904,14 +26069,18 @@ window.disCffTokenLine = window.disCffTokenLine || function (o) {
   // The two lines take their height as soon as the token field holds text, while it is
   // still being typed in. Left until the field is left, that would happen on the
   // mouse-down of whatever is clicked next, and move it.
+  // An emptied field stands for the remembered token again, if there is one: the
+  // lines keep their height and go back to saying how that one is.
   o.tok.addEventListener('input', function () {
-    if (o.tok.value.trim()) { reserve(true); } else { clear(); }
+    if (o.tok.value.trim()) { reserve(true); }
+    else if (o.kept()) { check(false); }
+    else { clear(); }
   });
   // The repository changed, so what the lines said about the old one no longer holds.
   // Asked once the typing pauses, not on every key.
   o.repo.addEventListener('input', function () {
     clearTimeout(timer);
-    if (o.tok.value.trim()) { timer = setTimeout(function () { check(true); }, 700); }
+    if (o.tok.value.trim() || o.kept()) { timer = setTimeout(function () { check(true); }, 700); }
   });
   function hold() { holdUntil = Date.now() + 3000; }
   // The click follows the release at once, so a moment after it is soon enough.
@@ -26077,25 +26246,52 @@ def cff_choice(form):
 CFF_TOKEN_JS = """
 <script>
 (function () {
-  var KEY = 'dis_cff_github_token';
+  // Where a remembered token used to be kept: this browser's storage, just as it was
+  // typed. One still there is handed to the server to be remembered as tokens now are
+  // (see CFF_KEPT_COOKIE), and taken out of the storage. Nothing is put there again.
+  var OLD = 'dis_cff_github_token';
   var tok = document.getElementById('cff_token');
   var rem = document.getElementById('cff_remember');
   var form = document.getElementById('cff_form');
   var forget = document.getElementById('cff_forget');
-  function get() { try { return localStorage.getItem(KEY) || ''; } catch (e) { return ''; } }
-  function put(v) { try { localStorage.setItem(KEY, v); } catch (e) {} }
-  function drop() { try { localStorage.removeItem(KEY); } catch (e) {} }
+  var status = document.getElementById('cff_token_status');
+  // Whether a token is remembered for this sign-in. The server says so; the token
+  // itself never comes back to a page, and no script can read where it is kept.
+  var kept = tok.getAttribute('data-kept') === '1';
+  function old() { try { return localStorage.getItem(OLD) || ''; } catch (e) { return ''; } }
+  function dropOld() { try { localStorage.removeItem(OLD); } catch (e) {} }
   var repo = document.getElementById('repo');
   var repoErr = document.getElementById('cff_repo_error');
   // Two lines under the token: whether GitHub accepts it, and whether it can read the
   // repository in the form (a valid token may still be limited to public repositories).
-  var line = window.disCffTokenLine({tok: tok, repo: repo,
-                                     status: document.getElementById('cff_token_status'),
-                                     access: document.getElementById('cff_token_repo')});
-  var saved = get();
-  if (saved && !tok.value) { tok.value = saved; rem.checked = true; }
-  if (saved) { forget.style.display = 'inline-block'; }
-  if (tok.value) { line.check(false); }
+  var line = window.disCffTokenLine({tok: tok, repo: repo, status: status,
+                                     access: document.getElementById('cff_token_repo'),
+                                     kept: function () { return kept; }});
+  function setKept(on) {
+    kept = on;
+    tok.placeholder = tok.getAttribute(on ? 'data-kept-says' : 'data-ask-says');
+    forget.style.display = on ? 'inline-block' : 'none';
+    rem.checked = on;
+  }
+  function post(url, data) {
+    return fetch(url, {method: 'POST', credentials: 'same-origin',
+                       body: new URLSearchParams(data || {})})
+      .then(function (r) { return r.json(); });
+  }
+  var legacy = old();
+  if (legacy && kept) { dropOld(); legacy = ''; }
+  if (legacy) {
+    post('/cff_token_keep', {token: legacy}).then(function (d) {
+      dropOld();     // remembered the new way, or not a token at all: gone from here either way
+      if (d.kept) { setKept(true); }
+      if (kept || tok.value) { line.check(false); }
+    }).catch(function () {
+      // Not moved this time, so it is used as it was: sending the form with Remember
+      // ticked keeps it, and the next page tries the move again.
+      if (!tok.value) { tok.value = legacy; rem.checked = true; }
+      line.check(false);
+    });
+  } else if (kept || tok.value) { line.check(false); }
   repo.addEventListener('input', function () { repoErr.style.display = 'none'; });
   form.addEventListener('submit', function (event) {
     var text = repo.value.trim();
@@ -26108,10 +26304,27 @@ CFF_TOKEN_JS = """
       repo.focus();
       return;
     }
-    if (rem.checked && tok.value) { put(tok.value); } else { drop(); }
+    // Remember goes with the form: the server keeps the token it is sent, or forgets
+    // the one it had, as the box says. Unticked, one still in the old storage (it
+    // could not be moved) goes as well, or the next page would remember it after all.
+    if (!rem.checked) { dropOld(); }
+  });
+  // A page loaded again can come back with the box as it was left before, not as the
+  // server sent it. Unticked on a page that says a token is remembered, it would have
+  // the token forgotten by the next button, with nothing on the page to show why.
+  window.addEventListener('pageshow', function (event) {
+    if (!event.persisted && kept) { rem.checked = true; }
   });
   forget.addEventListener('click', function () {
-    drop(); tok.value = ''; rem.checked = false; forget.style.display = 'none'; line.clear();
+    post('/cff_token_forget').then(function (d) {
+      if (!d.forgotten) { throw new Error('not forgotten'); }
+      dropOld(); setKept(false); tok.value = ''; line.clear();
+    }).catch(function () {
+      line.clear();
+      status.textContent = 'The token could not be forgotten just now. Reload the page '
+                         + 'and try again.';
+      status.style.color = 'goldenrod';
+    });
   });
 })();
 </script>
@@ -26129,18 +26342,66 @@ def cff_token_status():
       - Tools
     responses:
       '200':
-        description: JSON {valid, expires, remaining, limit, repo} or {valid: false, message}
+        description: >-
+          JSON {valid, expires, remaining, limit, repo} or {valid: false, message}. With
+          kept true, the answer is about the remembered token.
     '''
+    # With no token sent, the one remembered for this sign-in is checked: the page
+    # cannot send that one, because it never holds it.
+    typed = (request.form.get('token') or '').strip()
+    token = typed or cff_kept_token()
     try:
         # The repository is tried as the caller's own token only, so the answer shows
         # nothing that token's holder could not already see.
-        status = dis_cff.token_status(request.form.get('token'), request.form.get('repo'))
+        status = dis_cff.token_status(token, request.form.get('repo'))
     except dis_cff.CffError as err:
         status = {'valid': False, 'message': str(err)}
     except Exception as err:  # pylint: disable=broad-exception-caught
         print(f"CITATION.cff token check failed: {type(err).__name__}")
         status = {'valid': False, 'message': 'Could not check the token'}
+    if token and not typed:
+        status['kept'] = True
     resp = jsonify(status)
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+@app.route('/cff_token_keep', methods=['POST'])
+@restricted
+def cff_token_keep():
+    '''
+    Remember a GitHub token for the signed-in person, in an encrypted cookie
+    ---
+    tags:
+      - Tools
+    responses:
+      '200':
+        description: JSON {kept}, false when what was sent is not a token
+    '''
+    # Asked by a page that finds a token in the browser's storage, where one was
+    # remembered before (see CFF_TOKEN_JS). A token typed in the form is remembered by
+    # sending the form.
+    resp = jsonify({'kept': cff_keep_token(request.form.get('token'))})
+    resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+@app.route('/cff_token_forget', methods=['POST'])
+@restricted
+def cff_token_forget():
+    '''
+    Stop remembering the signed-in person's GitHub token
+    ---
+    tags:
+      - Tools
+    responses:
+      '200':
+        description: JSON {forgotten}
+    '''
+    # A POST behind the sign-in, as signing out is: a link or a form on another site
+    # cannot make a browser forget its token.
+    cff_forget_token()
+    resp = jsonify({'forgotten': True})
     resp.headers['Cache-Control'] = 'no-store'
     return resp
 
@@ -26179,7 +26440,8 @@ def cff_form_values(src):
           src: request.form or request.args
         Returns:
           dict: each of CFF_FIELDS (stripped text), and today and emails (bool). A
-                route adds had_token (bool): the request carried a GitHub token.
+                route adds what cff_form_token says about the GitHub token: had_token,
+                dropped and kept (bool).
     '''
     values = {name: (src.get(name) or '').strip() for name in CFF_FIELDS}
     values['today'] = src.get('today') == '1'
@@ -26219,36 +26481,53 @@ def cff_tick(values, label, name):
             f"for='{name}'>{label}</label></div>")
 
 
-def cff_token_html(used=False):
+def cff_token_html(values):
     ''' The GitHub token field with its Remember box, its two status lines and what
         happens to the token.
         Keyword arguments:
-          used: the request this page answers carried a token
+          values: cff_form_values output, with what a route adds about the token (see
+                  cff_form_token): had_token, dropped and kept
         Returns:
           HTML
     '''
-    # The field comes back empty, and the buttons on the page would go on without the
-    # token: for a private repository they would fail with no word about why. The first
-    # status line says so until a token is in the field again, which is at once if the
-    # browser has it remembered (CFF_TOKEN_JS).
-    gone = ("The token you entered was used once and was not kept. Enter it again to use "
-            "it on this page, or tick Remember." if used else '')
+    kept = bool(values.get('kept'))
+    # The field comes back empty, and with no token remembered the buttons on the page
+    # would go on without one: for a private repository they would fail with no word
+    # about why. The first status line says so until a token is in the field again.
+    gone = ''
+    if values.get('had_token'):
+        gone = ("The token you entered was used once and was not kept. Enter it again to "
+                "use it on this page, or tick Remember.")
+    elif values.get('dropped'):
+        gone = ("The remembered token was used this once more and is now forgotten, as "
+                "Remember was not ticked. Enter a token to use one on this page.")
+    # With a token remembered the two lines are about that one, as soon as the page's
+    # script has asked (CFF_TOKEN_JS): they have their height from the start, so
+    # nothing moves when the answer comes.
+    room = '; min-height:1.5em' if kept else ''
     return ("<div style='margin-bottom:14px'><label for='cff_token' style='display:block'>"
             "Your GitHub token (optional; needed for a private repository)</label>"
-            # The token is never written back into a page: the field always starts empty,
-            # and the browser fills it (CFF_TOKEN_JS) if the user had it remembered.
-            f"<input class='form-control' id='cff_token' {CFF_TOKEN_FIELD}>"
+            # The token is never written back into a page: the field always starts
+            # empty. A remembered one is not on the page at all, so the field says that
+            # it can stay empty, and the server uses the one it can open (cff_form_token).
+            f"<input class='form-control' id='cff_token' {CFF_TOKEN_FIELD} "
+            f"placeholder='{CFF_TOKEN_KEPT if kept else CFF_TOKEN_ASK}' "
+            f"data-kept='{1 if kept else 0}' data-kept-says='{CFF_TOKEN_KEPT}' "
+            f"data-ask-says='{CFF_TOKEN_ASK}'>"
             "<div class='form-check' style='margin-top:4px'><input class='form-check-input' "
-            "type='checkbox' id='cff_remember'><label class='form-check-label' "
+            "type='checkbox' id='cff_remember' name='remember' value='1'"
+            f"{' checked' if kept else ''}><label class='form-check-label' "
             "for='cff_remember'>Remember on this browser</label> "
             "<button type='button' id='cff_forget' class='btn btn-link btn-sm' "
-            "style='display:none'>Forget</button></div>"
-            "<div id='cff_token_status' style='font-size:0.9em; margin-top:4px"
-            f"{'; color:goldenrod' if used else ''}' aria-live='polite'>{gone}</div>"
-            "<div id='cff_token_repo' style='font-size:0.9em; max-width:620px' "
+            f"style='display:{'inline-block' if kept else 'none'}'>Forget</button></div>"
+            f"<div id='cff_token_status' style='font-size:0.9em; margin-top:4px{room}"
+            f"{'; color:goldenrod' if gone else ''}' aria-live='polite'>{gone}</div>"
+            f"<div id='cff_token_repo' style='font-size:0.9em; max-width:620px{room}' "
             "aria-live='polite'></div>"
             f"<div style='{CFF_HINT}'>It is sent to GitHub only, is not stored by DIS, and "
-            "is kept in this browser only if you tick Remember.</div>"
+            "is kept in this browser only if you tick Remember: encrypted there, so that "
+            "it works only on this site and only under your DIS sign-in. Signing out of "
+            "DIS forgets it.</div>"
             f"<details style='{CFF_HINT}'><summary>Which token to use</summary>Without "
             "one, requests share GitHub's limit of 60 an hour for this whole server, and may "
             "fail. A token gives you your own 5,000 an hour. For public repositories, use a "
@@ -26326,7 +26605,7 @@ def cff_main_html(values=None):
                         '520px')
             + "<div id='cff_repo_error' class='text-danger' role='alert' "
             "style='display:none; margin:-4px 0 10px'></div>"
-            + cff_token_html(values.get('had_token'))
+            + cff_token_html(values)
             + cff_release_html(values, "All three are optional. Left blank, a new file takes "
                                "the version and date from the latest release, and Zenodo is "
                                "asked whether it archives this repository (its DOI is offered "
@@ -26428,7 +26707,7 @@ def cff_existing_html(values, content, notice='', passed=False):
                                "hand edits included, is left exactly as it is, and the "
                                "result is checked against the official CFF 1.2.0 schema. "
                                "With all three blank, the text is only checked.")
-            + cff_token_html(values.get('had_token'))
+            + cff_token_html(values)
             # The form's first submit button, so it is what Enter in a text box presses
             + "<button type='submit' id='cff_update' class='btn btn-primary'>"
             "Update CITATION.cff</button> "
@@ -26466,8 +26745,10 @@ def cff_builder():
     posted = request.method == 'POST'
     values = cff_form_values(request.form if posted else request.args)
     repo = values['repo']
-    token = (request.form.get('token') or '').strip() if posted else ''
-    values['had_token'] = bool(token)
+    # The token typed in the form, else the one remembered for this sign-in. A GET
+    # carries no form, so it uses neither: its page only says whether one is remembered.
+    token, about = cff_form_token(request.form)
+    values.update(about)
     endpoint_access()
     # A message goes above the form, where it is seen; below it sat under the fold.
     html = cff_main_html(values)
@@ -26559,9 +26840,10 @@ def cff_update():
     # A browser posts a text box with CRLF line ends. The file's own are LF, and so are
     # the patterns that edit it and the size it is allowed.
     content = dis_cff.unix_lines(request.form.get('content'))
-    # Only for reading a private repository's file; never written back into a page.
-    token = (request.form.get('token') or '').strip()
-    values['had_token'] = bool(token)
+    # Only for reading a private repository's file; never written back into a page. The
+    # one typed in the form, else the one remembered for this sign-in.
+    token, about = cff_form_token(request.form)
+    values.update(about)
     endpoint_access()
     # The file's text for the page that goes back: what came with the form (the file as
     # read earlier, with any edits since) and, once the file has been read on this

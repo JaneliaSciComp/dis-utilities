@@ -15,11 +15,18 @@
         form for a sign-in and fill in a saved user name beside it. It is now a
         text field whose contents the stylesheet hides.
 
+    A fourth thing is the browser's to say as well. A remembered token used to sit in
+    the browser's storage just as it was typed, where any script on the site could
+    read it, and was put back in the field from there. It is now in a cookie that no
+    script can read, which opens only for the sign-in it was remembered for: so
+    whether a page can get at the token, and what Chrome holds once it is forgotten
+    or someone else has signed in, is asked of Chrome.
+
     This serves the real pages (the page tests' fake GitHub behind them, the site's
     own templates and stylesheet around them) to a headless Chrome on this machine,
     presses the form's buttons with real mouse events at several widths and timings,
-    clicks what is below the token after typing one, and reads the token field as
-    Chrome renders it.
+    clicks what is below the token after typing one, reads the token field as Chrome
+    renders it, and looks for the remembered token everywhere a page could find it.
 
     It is not part of the pytest run: it needs Chrome, takes a minute or so, and
     depends on timing. Run it by hand after changing the builder's forms or scripts:
@@ -78,12 +85,33 @@ window.addEventListener('submit', function (e) {
   e.preventDefault();
 });
 '''
+# A token as an earlier page remembered it, in the browser's storage. The page hands
+# it to the server to be remembered in a cookie and takes it out, so every run starts
+# with that move; put back before each later page, it is only taken out again.
 REMEMBER = "try { localStorage.setItem('dis_cff_github_token', %s); } catch (e) {}"
+VALID = "textContent.indexOf('The remembered token is valid') === 0"
 
 # A fresh page whose remembered token has been checked: nothing is left to arrive
-SETTLED = '''document.readyState === 'complete' && window.SUBMITTED === 0
+SETTLED = f'''document.readyState === 'complete' && window.SUBMITTED === 0
   && !!document.getElementById('repo') && document.getElementById('repo').value === ''
-  && document.getElementById('cff_token_status').textContent.indexOf('Token is valid') === 0'''
+  && document.getElementById('cff_token_status').{VALID}'''
+
+# The page has forgotten the token: Forget asks the server, so it takes a moment
+FORGOTTEN = '''document.getElementById('cff_forget').style.display === 'none'
+  && document.getElementById('cff_token').getAttribute('placeholder') === 'github_pat_...'
+  && document.getElementById('cff_token_status').textContent === ""'''
+
+# Everywhere a script on the page could look for the remembered token
+REACH = '''(function (token) {
+  var stored = null;
+  try { stored = localStorage.getItem('dis_cff_github_token'); } catch (e) {}
+  var field = document.getElementById('cff_token');
+  return {field: field.value.length, says: field.getAttribute('placeholder'),
+          ticked: document.getElementById('cff_remember').checked,
+          inPage: document.documentElement.outerHTML.indexOf(token) !== -1,
+          cookie: document.cookie.indexOf('dis_cff_token') !== -1, stored: stored !== null,
+          sent: new FormData(field.form).get('token')};
+})(%s)'''
 
 LOOK = '''(function () {
   var box = document.getElementById('%s').getBoundingClientRect();
@@ -92,8 +120,8 @@ LOOK = '''(function () {
 })()'''
 
 # The page about an existing file, once its remembered token has been checked
-SETTLED_FILE = '''document.readyState === 'complete' && !!document.getElementById('cff_content')
-  && document.getElementById('cff_token_status').textContent.indexOf('Token is valid') === 0'''
+SETTLED_FILE = f'''document.readyState === 'complete' && !!document.getElementById('cff_content')
+  && document.getElementById('cff_token_status').{VALID}'''
 
 # Sends the first page's form for the fake GitHub's o/full, as Update CITATION.cff
 # does. submit() fires no submit event, so COUNT_SUBMITS does not stop it.
@@ -162,17 +190,20 @@ ON_UPDATE = [(1400, 0.25, 0.04, 0.06, 0.12), (800, 0.75, 0.4, 0.06, 0.12),
 # checked on leaving its field, the answer drawn at once whatever was being pressed,
 # no height kept for the lines, the second line empty until a repository is known),
 # and with a password-type token field. Each pair is (what the page has now, what it
-# had).
+# had). The page is one that says a token is remembered, as every page here does.
 OLD_BEHAVIOR = (
     ("  function hold() { holdUntil = Date.now() + 3000; }", "  function hold() {}"),
     ("  function reserve(on) { o.status.style.minHeight = o.access.style.minHeight = "
      "on ? '1.5em' : ''; }", "  function reserve(on) {}"),
     ("  o.repo.addEventListener('input', function () {\n"
      "    clearTimeout(timer);\n"
-     "    if (o.tok.value.trim()) { timer = setTimeout(function () { check(true); }, 700); }\n"
+     "    if (o.tok.value.trim() || o.kept()) "
+     "{ timer = setTimeout(function () { check(true); }, 700); }\n"
      "  });",
      "  o.repo.addEventListener('change', function () "
-     "{ if (o.tok.value.trim()) { check(false); } });"),
+     "{ if (o.tok.value.trim() || o.kept()) { check(false); } });"),
+    # The lines of a page with a token remembered have their height from the server
+    ("; min-height:1.5em", ""),
     ("sayAccess('Which repositories it can read depends on the access it was given.');",
      "sayAccess('');"),
     ("type='text' name='token'", "type='password' name='token'"),
@@ -423,6 +454,7 @@ def click_below(chrome, address, switches, case):
     # The remembered token is forgotten: the lines empty and give up their height, as
     # on a page where no token has been entered yet
     chrome.evaluate("document.getElementById('cff_forget').click(); true")
+    chrome.wait_for(FORGOTTEN, 'Forget did not forget the token')
     chrome.evaluate(WATCH % json.dumps(selector))
     chrome.call('Input.insertText', text=TYPED)
     time.sleep(0.1)
@@ -473,7 +505,7 @@ def picture(chrome, folder, name):
     (folder / f'{name}.png').write_bytes(base64.b64decode(shot['data']))
 
 
-def token_fields(chrome, address, token, folder):
+def token_fields(chrome, address, folder):
     ''' Read the token field as Chrome renders it.
         Returns:
           What is wrong with it: a list, empty when nothing is
@@ -499,10 +531,12 @@ def token_fields(chrome, address, token, folder):
             wrong.append(f'the page has {count} password-type field(s) ({when})')
 
     open_page(chrome, address, 1100)
-    look('with a remembered token', len(token))
+    # A remembered token is not in the field: the field is empty, and says it can stay so
+    look('with a remembered token', 0)
     picture(chrome, folder, 'token_remembered')
-    chrome.evaluate("document.getElementById('cff_forget').click();"
-                    "document.getElementById('cff_token').focus(); true")
+    chrome.evaluate("document.getElementById('cff_forget').click(); true")
+    chrome.wait_for(FORGOTTEN, 'Forget did not forget the token')
+    chrome.evaluate("document.getElementById('cff_token').focus(); true")
     picture(chrome, folder, 'token_empty')
     chrome.call('Input.insertText', text=TYPED)
     time.sleep(0.3)
@@ -511,11 +545,92 @@ def token_fields(chrome, address, token, folder):
     return wrong
 
 
+def kept_cookie(chrome, address):
+    ''' The remembered token's cookie as Chrome holds it, or None '''
+    for cookie in chrome.call('Network.getCookies', urls=[address])['cookies']:
+        if cookie['name'] == 'dis_cff_token':
+            return cookie
+    return None
+
+
+def remembered_token(chrome, address, site, token, seed):
+    ''' Look for a remembered token everywhere a page could find it, then see what is
+        left of it once someone else has signed in.
+        Keyword arguments:
+          site: the pages' Site, whose person is who is signed in
+          token: the token that is remembered
+          seed: what puts the token in the browser's storage before each page, as an
+                earlier page left it (the identifier Chrome gave that script)
+        Returns:
+          What is wrong: a list, empty when nothing is
+    '''
+    wrong = []
+
+    def expect(good, said):
+        if not good:
+            wrong.append(said)
+
+    def reach(when):
+        got = chrome.evaluate(REACH % json.dumps(token))
+        expect(got['field'] == 0 and got['sent'] == '', f'the token field is not empty ({when})')
+        expect(not got['inPage'], f'the token is in the page ({when})')
+        expect(not got['cookie'], f'a script can see the cookie ({when})')
+        expect(not got['stored'], f"the token is in the browser's storage ({when})")
+        return got
+
+    open_page(chrome, address, 1100)
+    got = reach('remembered')
+    expect(got['says'].startswith('A token is remembered') and got['ticked'],
+           'the page does not say that a token is remembered')
+    cookie = kept_cookie(chrome, address)
+    expect(cookie is not None, 'Chrome holds no cookie for the remembered token')
+    if cookie:
+        expect(cookie['httpOnly'], 'the cookie is not HttpOnly')
+        expect(cookie.get('sameSite') == 'Lax', f"the cookie is SameSite={cookie.get('sameSite')}")
+        expect(token not in cookie['value'], 'the cookie holds the token as it was typed')
+    # The form goes without a token, and the server uses the one it can open: the page
+    # about a file comes back still saying that one is remembered
+    open_file_page(chrome, address, 1100)
+    reach('on the page about a file')
+    # Someone else signs in to DIS on this browser. Their page knows of no token, and
+    # the first person's copy is taken off the browser.
+    owner, site.person = site.person, {'_id': 'someone else at the same browser'}
+    try:
+        chrome.call('Page.navigate', url='about:blank')
+        time.sleep(0.15)
+        # Nothing puts the token back in the storage from here on
+        chrome.call('Page.removeScriptToEvaluateOnNewDocument', identifier=seed)
+        chrome.call('Page.navigate', url=address)
+        chrome.wait_for("document.readyState === 'complete' && !!document.getElementById("
+                        "'cff_token')", 'the page did not load for someone else')
+        time.sleep(0.5)
+        got = reach('for someone else')
+        expect(got['says'] == 'github_pat_...' and not got['ticked'],
+               'someone else is told that a token is remembered')
+        expect(kept_cookie(chrome, address) is None,
+               "someone else's sign-in left the first person's cookie on the browser")
+    finally:
+        site.person = owner
+    return wrong
+
+
+def old_behavior(site, switches, token):
+    ''' --control: have the pages served as they were (OLD_BEHAVIOR) '''
+    # A page that says a token is remembered, as the ones Chrome gets will
+    site.client.post('/cff_token_keep', data={'token': token})
+    page = site.get('/cff')
+    gone = [now for now, _ in OLD_BEHAVIOR if now not in page]
+    if gone:
+        raise Unusable('--control cannot put the old behavior back. The page no '
+                       'longer contains:\n  ' + '\n  '.join(gone))
+    switches['old'] = True
+
+
 def checks(args, folder):
     ''' Serve the pages, start Chrome and make the checks.
         Returns:
           (the number of bad presses, the number of bad clicks below the token, what
-           is wrong with the token fields)
+           is wrong with the token fields, what is wrong with a remembered token)
     '''
     binary = find_chrome(args.chrome or os.environ.get('CHROME'))
     patch = pytest.MonkeyPatch()
@@ -525,15 +640,11 @@ def checks(args, folder):
             site, address, switches, server = serve(patch)
             token = sys.modules['test_cff_pages'].USER_TOKEN
             if args.control:
-                page = site.get('/cff')
-                gone = [now for now, _ in OLD_BEHAVIOR if now not in page]
-                if gone:
-                    raise Unusable('--control cannot put the old behavior back. The page no '
-                                   'longer contains:\n  ' + '\n  '.join(gone))
-                switches['old'] = True
+                old_behavior(site, switches, token)
             chrome = Chrome(binary, profile)
-            chrome.call('Page.addScriptToEvaluateOnNewDocument',
-                        source=COUNT_SUBMITS + REMEMBER % json.dumps(token))
+            chrome.call('Page.addScriptToEvaluateOnNewDocument', source=COUNT_SUBMITS)
+            seed = chrome.call('Page.addScriptToEvaluateOnNewDocument',
+                               source=REMEMBER % json.dumps(token))['identifier']
             bad = lost_presses(chrome, address, switches,
                                PRESSES if args.control else PRESSES + SLOWER)
             if not args.control:
@@ -541,7 +652,10 @@ def checks(args, folder):
                                     'Update CITATION.cff')
             lost = lost_clicks(chrome, address, switches)
             switches['delay'] = 0.04
-            return bad, lost, token_fields(chrome, address, token, folder)
+            # The remembered token last: that ends with nothing putting it back
+            return (bad, lost, token_fields(chrome, address, folder),
+                    [] if args.control
+                    else remembered_token(chrome, address, site, token, seed))
         finally:
             if chrome:
                 chrome.close()
@@ -558,21 +672,27 @@ def run(args):
     folder = Path(args.screenshots).resolve() if args.screenshots else None
     if folder:
         folder.mkdir(parents=True, exist_ok=True)
-    bad, lost, wrong = checks(args, folder)
+    bad, lost, wrong, kept = checks(args, folder)
     print('Token field:')
     for line in wrong or ['a text field, contents hidden, placeholder readable, value sent']:
         print(f'  {line}')
     if folder:
         print(f'  pictures are in {folder}')
+    if not args.control:
+        print('Remembered token:')
+        for line in kept or ['in a cookie no script can read, nowhere in the page or the '
+                             "browser's storage, and gone for someone else"]:
+            print(f'  {line}')
     if args.control:
         print('\nControl, with the old behavior put back:')
         print(f"  lost presses: {'seen' if bad else 'NOT SEEN'}")
         print(f"  lost clicks below the token: {'seen' if lost else 'NOT SEEN'}")
         print(f"  a password-type token field: {'seen' if wrong else 'NOT SEEN'}")
         return 0 if bad and lost and wrong else 1
-    print(f"\n{'FAILED' if bad or lost or wrong else 'Passed'}: {bad} bad press(es), "
-          f"{lost} bad click(s) below the token, {len(wrong)} token field problem(s)")
-    return 1 if bad or lost or wrong else 0
+    print(f"\n{'FAILED' if bad or lost or wrong or kept else 'Passed'}: {bad} bad press(es), "
+          f"{lost} bad click(s) below the token, {len(wrong)} token field problem(s), "
+          f"{len(kept)} remembered token problem(s)")
+    return 1 if bad or lost or wrong or kept else 0
 
 
 def main():
