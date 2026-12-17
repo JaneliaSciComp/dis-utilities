@@ -102,6 +102,8 @@ Our curation conventions:
 * It is better NOT to select tags that say '(not a supervisory organization)'. These are just here for informational purposes.
 * If a postdoc or research assistant is an author but their group leader is not, we do not tag that DOI with that lab's tag(s).
 
+A DOI may also carry cost center tags, which a curator adds on the Curate tab of the DOI's page in the web application. They are not on this script's checklist, since they do not come from the authors, and the script keeps them exactly as they are whatever is selected, with or without `--auto`.
+
 Example usage:
 
     python3 update_tags.py --doi 10.1101/2023.07.18.549527 --write
