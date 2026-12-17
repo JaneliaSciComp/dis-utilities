@@ -15,6 +15,7 @@
 | pull_figshare.py | Produce a list of figshare DOIs eligible for insertion | [Every morning](https://jenkins.int.janelia.org/view/DIS/job/DIS-sync-pull_figshare/) |
 | pull_oa.py | Produce a list of OA.Works DOIs eligible for insertion | [Every morning](https://jenkins.int.janelia.org/view/DIS/job/DIS-sync-pull_oa/) |
 | pull_protocolsio.py| Produce a list of protocols.io DOIs eligible for insertion | [Every morning](https://jenkins.int.janelia.org/view/DIS/job/DIS-sync-pull_protocolsio/) |
+| sync_cost_centers.py | Keep the cost_center table in step with the list of cost centers on the Configuration system, for tagging DOIs; see [Cost centers](#cost-centers) | |
 | sync_github_accounts.py | Find the GitHub accounts of people in the orcid table and store them there; see [GitHub accounts](#github-accounts) | |
 | sync_orcid_profiles.py | Copy the Scopus, Google Scholar and ResearchGate profiles people list on their ORCID record to the orcid table; see [Profiles listed on ORCID records](#profiles-listed-on-orcid-records) | |
 | sync_pmid_to_dois.py | Add PubMed IDs to DOIs that don't have them | [Every morning](https://jenkins.int.janelia.org/view/DIS/job/DIS-sync-pmids/) |
@@ -54,6 +55,7 @@ the "sandbox-220614" project space.
 
 1. The libraries specified in requirements.txt need to be installed.
 2. The [Configuration system](https://github.com/JaneliaSciComp/configurator) must be accessible. The following configurations are used:
+    - cost_centers
     - databases
     - dis
     - dois
@@ -147,6 +149,64 @@ Only what the ORCID record shows to everyone is read. Each entry on an ORCID rec
 The ORCID record is the source, so there is no setting by hand: a profile that is no longer on the ORCID record is removed from the orcid collection on the next run, and to add or correct one a person edits their ORCID record. A record that ORCID could not be asked about is left as it is, so an outage removes nothing.
 
 Nothing is written without `--write`. A summary email goes to the developer with `--test`, or with `--write` when something changed. A run makes about 1,000 requests to ORCID and takes about a minute and a half. It needs no token.
+
+## Cost centers
+
+*sync_cost_centers.py* keeps the cost_center collection in step with the *cost_centers* configuration, which is where the current list of cost centers always is. The "Cost centers" section of the Curate tab on a DOI page reads the collection to offer cost centers for tagging; the web application never asks the Configuration system itself.
+
+A cost center a curator adds there is a tag like any other: an entry in *jrc_tag* under the cost center's name, shown on the DOI's Author tags tab, on its own tag page and in the tag counts. It has the three keys every entry has, with the type "cost_center" and the cost center's code where a supervisory organization's would be:
+```
+    {"name": "Shared Instrument Fund", "code": {"code": "CC10010", "active": true}, "type": "cost_center"}
+```
+Only the Curate tab adds or removes one. The programs that write a DOI's whole tag list (*update_tags.py*, *convert_tag_codes.py*) carry such an entry over as it is.
+
+Only cost centers at Janelia Research Campus are kept, the inactive ones included, so that a cost center on an old DOI still has a name after it is closed. An entry looks like this:
+```
+    {"code": "CC10010", "name": "Shared Instrument Fund", "active": true, "updated": ...}
+    {"code": "CC10020", "name": "Jane Doe", "active": true,
+     "left_out": {"why": "lab", "name": "Jane Doe Lab"}, "updated": ...}
+```
+The code is the key: names change, and the program follows them. `left_out` marks a cost center that a DOI should not be tagged with, and says why:
+
+| why | The cost center... | Example |
+| --- | ------------------ | ------- |
+| tbd | is a placeholder, for labs or people who are not named yet: its name has the word "TBD" | "TBD Labs_Biology" |
+| ignored | has the name of an organization on the ignore list (*to_ignore*, type "group"), whose people *add_people_to_orcid.py* does not take into the orcid collection | "Campus Guests" |
+| name | has the name of a supervisory organization | "Fly Light" and FlyLight |
+| lab | is named for the person who heads a lab: its name, less a trailing " - Janelia" or a note in parentheses, is either the lab's name without "Lab" or a name the orcid collection holds for a person whose group is a lab | "Jane Doe - Janelia" and Jane Doe Lab |
+| project | has a name the project map (*project_map*) holds: a project's own, or another name for it | "Widget Atlas" and the project Widget Atlas Team |
+
+The tests are made in that order, and names are compared without case, spaces or punctuation throughout. `name` in `left_out` is the organization or project, for all but "tbd". For "name", "lab" and "project" it is a supervisory organization or a project, which is a tag in *jrc_tag* already and says what the cost center would; it leaves the cost center out whether or not the organization is still active or the project still in use. A tag goes by its name, so two things with one name would be one tag. An organization may be on the ignore list and a supervisory organization we hold as well: "ignored" is said first, so that a curator is not pointed to a tag for it. A cost center that names a person with a title ("Project Team Fellow - Jane Doe") or a person who heads no lab is not left out. The Curate tab offers the cost centers that are active and not left out.
+
+Unlike *sync_suporg_to_mongo.py*, which only adds, this program also applies a change of name or status. A cost center that is no longer on the list is made inactive and never deleted. The program never writes to a DOI. It does read the DOIs' cost center tags, because a tag keeps the name the cost center had when it was added: when a cost center is renamed, the run reports how many DOIs still carry the old name, found by the code in the tag, so that a curator can remove the tag and add it again. The run stops without writing when the list comes back with fewer than half the cost centers the collection holds, or when the supervisory organizations or the lab heads cannot be read. An empty ignore list or project map does not stop it.
+
+Nothing is written without `--write`; a run without it connects with the read-only database account. A summary email goes to the developer with `--test`, or with `--write` when something changed. A run makes one request to the Configuration system and takes a few seconds.
+
+The run lists each change, and says for a new cost center whether it is offered:
+```
+    CC10010    Shared Instrument Fund: new; offered for tagging
+    CC10020    Jane Doe: new; not offered for tagging: the cost center of Jane Doe Lab
+    CC10010    Shared Instrumentation: renamed from "Shared Instrument Fund"
+    CC10010    Shared Instrumentation: 3 DOIs tagged under the old name "Shared Instrument Fund"; remove the tag and add it again on the Curate tab
+```
+"New" means new to the collection, which holds every cost center at Janelia. Results of a typical run:
+```
+    Cost centers on the list:                       1,335
+    At Janelia Research Campus:                     420
+      Active:                                       253
+      Active, a placeholder (TBD):                  9
+      Active, with an ignored organization's name:  5
+      Active, the cost center of a lab:             51
+      Active, with an organization's name:          33
+      Active, with a project's name:                1
+      Offered for tagging:                          154
+    New in the collection:                          0
+    Changed:                                        0
+    No longer on the list:                          0
+    Entries written:                                0
+    Cost center tags on DOIs:                       0
+      Under a name since changed:                   0
+```
 
 ## DOIs
 

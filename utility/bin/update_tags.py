@@ -2,7 +2,7 @@
     Update tags for selected DOIs
 """
 
-__version__ = '9.1.1'
+__version__ = '9.2.0'
 
 import argparse
 import collections
@@ -28,6 +28,10 @@ DB = {}
 PROJECT = {}
 SUPORG = {}
 MSG = []
+# The type of a jrc_tag entry that is a cost center. Those are added and
+# removed on the Curate tab of the web application (its COST_CENTER_TYPE), not
+# here: this program tags by author, and no author has a cost center.
+COST_CENTER_TYPE = 'cost_center'
 # Counters
 COUNT = collections.defaultdict(lambda: 0, {})
 
@@ -334,6 +338,31 @@ def process_tags(ans, tagd):
     return payload
 
 
+def keep_cost_centers(rec, payload):
+    """ Carry a DOI's cost center tags into the tag list about to be written
+
+        This program replaces the whole jrc_tag list with the tags chosen for
+        the DOI's authors, each built from its name: a supervisory
+        organization's code when the name is one, else type "affiliation"
+        with no code. A cost center tag is neither. It was put on the DOI by a
+        curator, cannot be chosen here, and built from its name it would lose
+        its code and its type - so it is kept exactly as stored, whatever was
+        chosen. A chosen tag of the same name gives way to it: tags go by
+        name, and the name is on the DOI already.
+        Keyword arguments:
+          rec: DOI record
+          payload: DOI payload; its jrc_tag list is changed in place
+        Returns:
+          None
+    """
+    kept = [tag for tag in rec.get('jrc_tag') or []
+            if isinstance(tag, dict) and tag.get('type') == COST_CENTER_TYPE]
+    if not kept or 'jrc_tag' not in payload:
+        return
+    names = {tag.get('name') for tag in kept}
+    payload['jrc_tag'] = [tag for tag in payload['jrc_tag'] if tag['name'] not in names] + kept
+
+
 def tag_single_doi(rec, jrc_term):
     """ Tag a single DOI
         Keyword arguments:
@@ -428,6 +457,7 @@ def update_single_doi(rec):
                 ans['checklist'].append(f"{tag['name']} ")
                 tagd[f"{tag['name']} "] = tag['name']
     payload = process_tags(ans, tagd)
+    keep_cost_centers(rec, payload)
     # Newsletter
     if ans.get('newsletter') == 'Yes':
         payload['jrc_newsletter'] = today

@@ -79,7 +79,7 @@ from dis_state import CVTERM, PROJECT
 # on the image. feat -> minor, everything else -> patch, in the same commit as
 # the change. Forgetting is survivable: ocbuild warns that the tag already
 # exists in the ImageStream rather than silently overwriting it.
-__version__ = "120.157.0"
+__version__ = "120.158.0"
 # Database
 DB = {}
 INSENSITIVE = Collation(locale='en', strength=CollationStrength.PRIMARY)
@@ -5948,6 +5948,47 @@ def tag_ack_search_row(tag):
     return f"<tr><td>Acknowledgement search</td><td>{body}</td></tr>"
 
 
+def cost_center_named(name):
+    ''' The cost center a tag name stands for, if it is one a DOI may carry
+
+        Tags go by name, so this is a lookup by name. A cost center that is
+        left out of tagging (a lab's own, a namesake of an organization or
+        project, a placeholder) is not the meaning of a tag that shares its
+        name, and is not returned.
+        Keyword arguments:
+          name: tag name
+        Returns:
+          The cost_center entry {code, name, active}, or None - also when the
+          collection cannot be read, which costs the page two rows and no more
+    '''
+    try:
+        return DB['dis'].cost_center.find_one({"name": name, "left_out": {"$exists": False}},
+                                              {"_id": 0, "code": 1, "name": 1, "active": 1})
+    except Exception as err:
+        print(f"Could not read cost center {name!r}: {err}")
+        return None
+
+
+def cost_center_rows(center):
+    ''' The tag page's property rows for a cost center tag
+
+        The code and status come from the cost_center collection. A tag whose
+        cost center has been renamed since it was added no longer has an entry
+        under its name, and gets the type alone.
+        Keyword arguments:
+          center: from cost_center_named, or None
+        Returns:
+          HTML table rows
+    '''
+    html = "<tr><td>Tag type</td><td>Cost center</td></tr>"
+    if not center:
+        return html
+    html += f"<tr><td>Code</td><td>{escape(str(center.get('code') or ''))}</td></tr>"
+    color, state = ('lime', 'Active') if center.get('active') else ('yellow', 'Inactive')
+    html += f"<tr><td>Status</td><td><span style='color: {color};'>{state}</span></td></tr>"
+    return html
+
+
 def get_tag_details(tag):
     ''' Generate details on a tag from the orcid and suporg collections
         Keyword arguments:
@@ -5998,7 +6039,11 @@ def get_tag_details(tag):
         else:
             html += "<span style='color: yellow;'>Inactive</span></td></tr>"
     else:
-        html += f"<tr><td>Tag type</td><td>{tagtype}</td></tr>"
+        center = cost_center_named(tag)
+        if center or COST_CENTER_TYPE in pdict:
+            html += cost_center_rows(center)
+        else:
+            html += f"<tr><td>Tag type</td><td>{tagtype}</td></tr>"
     html += tag_rrid_row(tag)
     html += tag_ack_search_row(tag)
     if acnt:
@@ -6273,7 +6318,7 @@ def _register_openapi_components(spec):
                           {"type": "array", "items": {"type": "string"}}]},
             "is_preprint": {"type": "boolean"},
             "jrc_tag": {"type": "array", "items": {"type": "string"},
-                        "description": "Project/lab tag names"},
+                        "description": "Tag names (lab, team, project or cost center)"},
             "type": {"type": "string", "description": "Crossref work type"},
             "subtype": {"type": "string"}}})
     spec.components.schema("AcknowledgementList", {
@@ -6819,7 +6864,7 @@ def get_doi_authors(doi):
     if 'jrc_tag' in row:
         for atag in row['jrc_tag']:
             if atag['name'] not in tagname:
-                if atag['name'] in orgs:
+                if atag['name'] in orgs or atag.get('type') == COST_CENTER_TYPE:
                     code = atag['code']
                     tagtype = atag['type']
                 else:
@@ -11757,8 +11802,8 @@ def _date_text(val):
 def curate_panel(doi, row, authors=None, pending=None, held=None):
     ''' The Curate tab on /doiui: controls that change what the record says
 
-        Newsletter date, acknowledgement text, acknowledgement tags, tags and
-        author credits. Each is a small form posting to /doi_edit, which
+        Newsletter date, acknowledgement text, acknowledgement tags, tags, cost
+        centers and author credits. Each is a small form posting to /doi_edit, which
         redirects back here - so the note it leaves travels in the session,
         the way /project_edit's does, and a refresh does not re-post the
         change. A reader holding only the acknowledgement-tag term sees that
@@ -11872,6 +11917,10 @@ def curate_panel(doi, row, authors=None, pending=None, held=None):
     derived = _derived_tags(authors, project_map, suporgs)
     trows, names = [], []
     for tag in row.get('jrc_tag') or []:
+        if tag.get('type') == COST_CENTER_TYPE:
+            # A tag like the rest on every other page; here it has a section
+            # of its own, with its own list to add from.
+            continue
         name = tag.get('name') or ''
         ename = escape(name)
         names.append(ename)
@@ -11901,6 +11950,8 @@ def curate_panel(doi, row, authors=None, pending=None, held=None):
              f"<datalist id='tag-choices'>{options}</datalist>"
              f"<div class='flexitemauto'>{button}Add</button></div></div></form>")
     html += section('tag', 'Tags', ', '.join(names) if names else 'none', body)
+    # Cost centers
+    html += _costcenter_section(section, row, edoi, button, muted)
     # Janelia author credits
     credited = row.get('jrc_author') or []
     rows_, unlisted = _author_rows(authors, credited, _person_by_employee_id)
@@ -11976,6 +12027,22 @@ def curate_panel(doi, row, authors=None, pending=None, held=None):
              "(its name variants) is what needs correcting. A tag added by hand "
              "survives every re-sync and can be removed. Only active supervisory "
              "organizations and projects may be tags.</p>"
+             "<p><b>Cost centers</b> are tags too. Each is stored with the others in "
+             "<code>jrc_tag</code>, under the cost center's name, with the type "
+             "<code>cost_center</code> and its code, and is shown like any tag: on "
+             "the DOI's Author tags tab, on its own tag page and in the tag counts. "
+             "They are added and removed here only, from a list of their own: no "
+             "nightly program adds or removes them, and they play no part in "
+             "acknowledgement tagging. Only active cost centers at Janelia are "
+             "offered. A cost center that is a lab's own, or that has the name of a "
+             "supervisory organization or a project, is left out, because the lab, "
+             "organization or project is a tag already: use that tag. A placeholder "
+             "(a name with \"TBD\" in it) is left out as well, and so is a cost center "
+             "with the name of an organization on the ignore list, whose people are "
+             "not on the roster. A cost center closed after it was added stays on "
+             "the DOI, marked inactive, and can be removed. The tag keeps the name "
+             "the cost center had when it was added: if the cost center is renamed, "
+             "remove it and add it again.</p>"
              "<p><b>Author credits</b> are the employee IDs in <code>jrc_author</code>: "
              "what puts a paper on a person's page and in the author counts, and what "
              "decides first/last Janelia author. An author can be credited only with "
@@ -12743,7 +12810,14 @@ DERIVED_DEFAULT_TAGS = ('AI Initiative', 'Janelia Experimental Technology (jET)'
                         'Scientific Computing Software')
 # The Curate tab's collapsible sections, keyed by the prefix of the actions
 # that belong to them (newsletter_set -> newsletter, tag_add -> tag, ...).
-CURATE_SECTIONS = ('newsletter', 'ack', 'acktag', 'tag', 'author')
+CURATE_SECTIONS = ('newsletter', 'ack', 'acktag', 'tag', 'costcenter', 'author')
+# The type of a jrc_tag entry that is a cost center: {name, code: {code,
+# active}, type}, the shape of a supervisory organization's entry with the
+# cost center's code in place of the organization's. Only the Curate tab
+# writes one. The programs that rewrite a DOI's tag list (update_tags.py,
+# convert_tag_codes.py) know the type by this same word and carry such an
+# entry over as it is.
+COST_CENTER_TYPE = 'cost_center'
 # Where the curators are. "Today" for the newsletter date is computed here,
 # not in the server's zone (UTC in production).
 CURATION_TZ = 'America/New_York'
@@ -12855,6 +12929,11 @@ def _save_tag(row, me, action, name, derived, suporgs, projects):
         rewrite of the list, so two curators on one record cannot overwrite
         each other; an emptied list is unset, since the nightly programs test
         the field's presence.
+
+        A cost center is a tag in the same list, but not one this function
+        handles: it is added and removed by code in the Cost centers section
+        (_save_cost_center). Its name still counts as taken, so no second tag
+        can be added under it.
         Keyword arguments:
           row: dois collection document
           me: the signed-in curator
@@ -12868,11 +12947,16 @@ def _save_tag(row, me, action, name, derived, suporgs, projects):
     doi = row['doi']
     name = (name or '').strip()
     names = [tag.get('name') for tag in row.get('jrc_tag') or []]
+    centers = {tag.get('name') for tag in row.get('jrc_tag') or []
+               if tag.get('type') == COST_CENTER_TYPE}
     if not name:
         return render_warning("No tag name given.", 'warning')
     if action == 'tag_remove':
         if name not in names:
             return render_warning(f"\"{name}\" is not a tag on this DOI.", 'warning')
+        if name in centers:
+            return render_warning(f"\"{name}\" is a cost center. Remove it in the Cost "
+                                  "centers section.", 'warning')
         if name in derived:
             return render_warning(f"\"{name}\" comes from {', '.join(derived[name])}'s "
                                   "roster record and would be put back by the nightly "
@@ -12933,6 +13017,283 @@ def _save_tag_action(row, me, action):
                                   "not removed.", 'error')
         derived = _derived_tags(authors, project_map, suporgs)
     return _save_tag(row, me, action, request.form.get('name'), derived, suporgs, projects)
+
+
+def _cost_centers():
+    ''' The cost centers at Janelia a DOI may carry
+
+        The cost_center collection, which sync_cost_centers.py keeps in step
+        with the list on the configuration system. The page reads the
+        collection and never that system: this application is deployed apart
+        from it. An entry is {code, name, active} and, for a cost center a DOI
+        should not be tagged with, left_out: {why[, name]}. "why" is "tbd" for
+        a placeholder; "ignored" for one with the name of an organization on
+        the ignore list; or "lab" (a lab's own cost center), "name" (one with
+        a supervisory organization's name) or "project" (one with a project's
+        name), where the lab, organization or project is a tag already and
+        says what the cost center would. "name" is that organization or
+        project, for all but "tbd".
+
+        None, not {}, when the collection cannot be read, so that an add is
+        refused as a failure and not as "no such cost center".
+        Keyword arguments:
+          None
+        Returns:
+          code -> entry, or None when the read failed
+    '''
+    try:
+        return {rec['code']: rec
+                for rec in DB['dis'].cost_center.find({}, {"_id": 0, "code": 1, "name": 1,
+                                                           "active": 1, "left_out": 1})
+                if rec.get('code')}
+    except Exception as err:
+        print(f"Could not read cost centers: {err}")
+        return None
+
+
+def _cost_center_tags(row):
+    ''' The cost centers among a DOI's tags
+
+        A cost center is a jrc_tag entry of type COST_CENTER_TYPE whose code
+        is {code, active}, as a supervisory organization's is. The code is
+        read defensively: a list rewritten by a program that does not know the
+        type may have left a bare string there.
+        Keyword arguments:
+          row: dois collection document
+        Returns:
+          List of (code, entry), in the order stored
+    '''
+    found = []
+    for tag in row.get('jrc_tag') or []:
+        if not isinstance(tag, dict) or tag.get('type') != COST_CENTER_TYPE:
+            continue
+        code = tag.get('code')
+        if isinstance(code, dict):
+            code = code.get('code')
+        found.append((str(code or ''), tag))
+    return found
+
+
+def _costcenter_section(section, row, edoi, button, muted):
+    ''' The Curate tab's cost-centers section
+
+        A table of the cost centers among the DOI's tags, and a box to add
+        one. A cost center is a tag like any other everywhere else; here it
+        has a section of its own because it is picked from its own list and
+        goes by its code. The table shows the tag's name, which is the name
+        the cost center had when it was added, and says so when the cost
+        center has since been renamed. The box suggests the cost centers that
+        are active and not left out (see _cost_centers), as "<code> <name>",
+        so that typing any part of either finds it, and leaves out any whose
+        name is a tag on this DOI already.
+        Keyword arguments:
+          section: curate_panel's section builder
+          row: dois collection document
+          edoi: escaped DOI
+          button: the opening tag of a Save-colored button
+          muted: inline style for secondary text
+        Returns:
+          HTML
+    '''
+    centers = _cost_centers()
+    taken = {tag.get('name') for tag in row.get('jrc_tag') or [] if isinstance(tag, dict)}
+    trows, codes, labels = [], [], []
+    for code, tag in _cost_center_tags(row):
+        center = (centers or {}).get(code) or {}
+        name = tag.get('name') or ''
+        ename = escape(name)
+        codes.append(code)
+        labels.append(escape(f"{name} ({code})" if name else code))
+        if centers is None:
+            state = f"<span style='{muted}'>&mdash;</span>"
+        elif not center:
+            state = f"<span style='{muted}'>not on the list</span>"
+        elif not center.get('active'):
+            state = f"<span style='{muted}'>inactive</span>"
+        else:
+            state = "active"
+        if center.get('name') and center['name'] != name:
+            state += (f" <span style='{muted}'>&middot; now named "
+                      f"{escape(center['name'])}</span>")
+        control = (f"<form method='POST' action='/doi_edit/{edoi}' style='display:inline'>"
+                   "<input type='hidden' name='action' value='costcenter_remove'>"
+                   f"<input type='hidden' name='code' value='{escape(code)}'>"
+                   f"{button}Remove</button></form>")
+        trows.append([code, safe(f"<a href='/tag/{ename}'>{ename}</a>"), safe(state),
+                      safe(control)])
+    if trows:
+        body = render_table(['Code', 'Cost center', 'Status', ''], trows,
+                            table_id='curate-costcenters', css='standard curate-table')
+    else:
+        body = "<p>No cost centers.</p>"
+    choices = sorted((str(rec.get('name') or ''), code) for code, rec in (centers or {}).items()
+                     if rec.get('active') and not rec.get('left_out') and code not in codes
+                     and rec.get('name') not in taken)
+    if centers is None:
+        body += f"<p style='{muted}'>The cost center list could not be read.</p>"
+    elif not choices:
+        body += (f"<p style='{muted}'>There is no cost center to add: the list is empty, or "
+                 "every cost center on it is on this DOI already.</p>")
+    else:
+        options = "".join(f"<option value='{escape(f'{code} {name}')}'>"
+                          for name, code in choices)
+        body += (f"<form method='POST' action='/doi_edit/{edoi}' style='margin-top:8px'>"
+                 "<input type='hidden' name='action' value='costcenter_add'>"
+                 "<div class='flexcontainer'><div class='flexitem'>"
+                 "<input class='form-control' name='code' list='costcenter-choices' required "
+                 "placeholder='Cost center name or code'></div>"
+                 f"<datalist id='costcenter-choices'>{options}</datalist>"
+                 f"<div class='flexitemauto'>{button}Add</button></div></div></form>")
+    return section('costcenter', 'Cost centers', ', '.join(labels) if labels else 'none', body)
+
+
+def _cost_center_code(value, centers):
+    ''' The cost center a curator named in the add box
+
+        The box suggests "<code> <name>", so the code is the first word. A
+        name typed alone is taken too, when exactly one cost center has it.
+        Keyword arguments:
+          value: what was typed or picked, with single spaces
+          centers: from _cost_centers
+        Returns:
+          The code, or the value as given when it names no cost center
+    '''
+    first = value.split(' ')[0].upper()
+    if first in centers:
+        return first
+    named = [code for code, rec in centers.items()
+             if str(rec.get('name') or '').lower() == value.lower()]
+    return named[0] if len(named) == 1 else value
+
+
+def _save_cost_center(row, me, action, value, centers):
+    ''' Add a cost center to, or remove one from, a DOI
+
+        A cost center is a tag: an entry {name, code: {code, active}, type:
+        COST_CENTER_TYPE} in jrc_tag, beside the supervisory organizations and
+        projects, so that every page that shows or counts tags shows and
+        counts it with no knowledge of cost centers. The name is the tag, as
+        it is for every other entry; the code is carried so the cost center
+        can be told from a name that has since changed. No nightly program
+        derives one, so every entry was placed by a curator and any entry can
+        be removed; who and when is on the Processing tab.
+
+        $push and $pull rather than a rewrite, so two curators on one record
+        cannot overwrite each other. The push is conditional on the name not
+        being there, so a double submit cannot add it twice and no two tags on
+        a DOI share a name; the field is unset only if the list is in fact
+        empty by then. The pull is by the stored name and the type - the entry
+        is found by its code first - which keeps it to the top-level fields
+        the tag removal has always matched on.
+
+        An add is refused for a cost center that is unknown, inactive, or left
+        out - a placeholder, one named for an ignored organization, or one a
+        lab, supervisory organization or project says the same as (see
+        _cost_centers): the box only suggests, so the rule is applied here.
+        It is refused, too, when the DOI already has a tag of that name. A
+        removal needs no list: a cost center that has since been closed, or
+        has left the list, must still come off.
+        Keyword arguments:
+          row: dois collection document
+          me: the signed-in curator
+          action: 'costcenter_add' or 'costcenter_remove'
+          value: the code (remove), or what was typed in the add box
+          centers: from _cost_centers; None when it could not be read
+        Returns:
+          Rendered note
+    '''
+    doi = row['doi']
+    tags = [tag for tag in row.get('jrc_tag') or [] if isinstance(tag, dict)]
+    held = _cost_center_tags(row)
+    codes = [code for code, _ in held]
+    value = ' '.join(str(value or '').split())
+    if not value:
+        return render_warning("No cost center given.", 'warning')
+    if action == 'costcenter_remove':
+        code = value
+        if code not in codes:
+            return render_warning(f"{code} is not a cost center on this DOI.", 'warning')
+        name = next((tag.get('name') for held_code, tag in held if held_code == code), '') or ''
+        query = {"doi": doi}
+        change = {"$pull": {"jrc_tag": {"name": name, "type": COST_CENTER_TYPE}}}
+        verb = 'costcenter_removed'
+    else:
+        if centers is None:
+            return render_warning("The cost center list could not be read, so nothing was "
+                                  "added. Try again in a moment.", 'error')
+        code = _cost_center_code(value, centers)
+        center = centers.get(code)
+        if not center:
+            return render_warning(f"\"{value}\" is not a cost center at Janelia, so it "
+                                  "cannot be added.", 'warning')
+        name = center.get('name') or ''
+        if code in codes:
+            return render_warning(f"{code} ({name}) is already on this DOI.", 'warning')
+        if not center.get('active'):
+            return render_warning(f"{code} ({name}) is inactive, so it cannot be added.",
+                                  'warning')
+        mark = center.get('left_out') or {}
+        if mark.get('why') == 'tbd':
+            return render_warning(f"{code} ({name}) is a placeholder for a cost center that "
+                                  "has no name yet, so it cannot be added.", 'warning')
+        if mark.get('why') == 'ignored':
+            # No tag is suggested: the organization is one we pass over.
+            return render_warning(f"{code} ({name}) has the name of {mark.get('name')}, an "
+                                  "organization on the ignore list, so it cannot be added.",
+                                  'warning')
+        if mark:
+            what = {"lab": "is the cost center of",
+                    "project": "is a name for the project"}.get(mark.get('why'),
+                                                                "has the name of")
+            return render_warning(f"{code} ({name}) {what} {mark.get('name')}, so it is not "
+                                  f"added as a cost center. Use the tag \"{mark.get('name')}\" "
+                                  "in the Tags section.", 'warning')
+        if not name:
+            return render_warning(f"{code} has no name on the list, so it cannot be a tag.",
+                                  'warning')
+        if name in [tag.get('name') for tag in tags]:
+            # Tags go by name on every page, so two under one name would be
+            # one tag counted twice.
+            return render_warning(f"\"{name}\" is already a tag on this DOI, so {code} "
+                                  "cannot be added under the same name.", 'warning')
+        entry = {"name": name, "code": {"code": code, "active": True},
+                 "type": COST_CENTER_TYPE}
+        query = {"doi": doi, "jrc_tag.name": {"$ne": name}}
+        change = {"$push": {"jrc_tag": entry}}
+        verb = 'costcenter_added'
+    label = f"{code} ({name})" if name else code
+    try:
+        result = DB['dis'].dois.update_one(query, change)
+        gone = sum(1 for tag in tags
+                   if tag.get('name') == name and tag.get('type') == COST_CENTER_TYPE)
+        if verb == 'costcenter_removed' and gone == len(row.get('jrc_tag') or []):
+            # The nightly programs test the field's presence, so an emptied
+            # list is unset - but only if it is empty by now.
+            DB['dis'].dois.update_one({"doi": doi, "jrc_tag": {"$size": 0}},
+                                      {"$unset": {"jrc_tag": ""}})
+    except Exception as err:
+        print(f"Could not {action} {code!r} for {doi}: {err}")
+        return render_warning("Could not save that change.", 'error')
+    if verb == 'costcenter_added' and not result.matched_count:
+        # Somebody added it between the page being read and this write.
+        return render_warning(f"{label} is already on this DOI.", 'warning')
+    print(f"{verb} {code!r} on {doi} by {me.get('orcid')}")
+    done = 'added' if verb == 'costcenter_added' else 'removed'
+    record_doi_event(doi, verb, me, f"{done} {label}")
+    return render_warning(f"{done.capitalize()} cost center {label}.", 'success')
+
+
+def _save_cost_center_action(row, me, action):
+    ''' Gather what _save_cost_center needs from the request and the database
+        Keyword arguments:
+          row: dois collection document
+          me: the signed-in curator
+          action: 'costcenter_add' or 'costcenter_remove'
+        Returns:
+          Rendered note
+    '''
+    centers = _cost_centers() if action == 'costcenter_add' else {}
+    return _save_cost_center(row, me, action, request.form.get('code'), centers)
 
 
 # Longest acknowledgement text the panel accepts. The longest harvested one is
@@ -13109,6 +13470,8 @@ def doi_edit(doi):
         note = _save_acknowledgements(row, me, action, request.form.get('text'))
     elif action in ('tag_add', 'tag_remove'):
         note = _save_tag_action(row, me, action)
+    elif action in ('costcenter_add', 'costcenter_remove'):
+        note = _save_cost_center_action(row, me, action)
     elif action in ('author_add', 'author_remove'):
         note = _save_author_action(row, me, action)
     else:

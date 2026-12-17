@@ -10,9 +10,13 @@
     organization. This pass retypes those too. Idempotent: an entry already
     in the target shape is left alone, and a DOI with nothing to change is
     not written.
+
+    A cost center tag (type "cost_center", added on the Curate tab of the web
+    application) is left exactly as it is: its code is a cost center's, not a
+    supervisory organization's, and the rule above would call it "suporg".
 """
 
-__version__ = '1.1.0'
+__version__ = '1.1.1'
 
 import argparse
 import collections
@@ -28,6 +32,8 @@ import doi_common.doi_common as DL
 DB = {}
 # General
 NOCODE = {}
+# The type of a jrc_tag entry that is a cost center
+COST_CENTER_TYPE = 'cost_center'
 # Counters
 COUNT = collections.defaultdict(lambda: 0, {})
 
@@ -105,6 +111,10 @@ def processing():
         dirty = False
         for tag in row['jrc_tag']:
             COUNT['tags_found'] += 1
+            if tag.get('type') == COST_CENTER_TYPE:
+                tags.append(tag)
+                COUNT['cost_centers'] += 1
+                continue
             # A dict code is kept as is (the org may since have left the suporg
             # collection); anything else is resolved from the name.
             code = tag.get('code') if isinstance(tag.get('code'), dict) \
@@ -135,6 +145,7 @@ def processing():
     print(f"DOIs read:              {COUNT['read']:,}")
     print(f"Tags found:             {COUNT['tags_found']:,}")
     print(f"Tags already in shape:  {COUNT['already_converted']:,}")
+    print(f"Cost centers kept:      {COUNT['cost_centers']:,}")
     print(f"Tags changed:           {COUNT['tags_processed']:,}")
     print(f"  code rewritten:       {COUNT['recoded']:,}")
     print(f"  type corrected:       {COUNT['retyped']:,}")
