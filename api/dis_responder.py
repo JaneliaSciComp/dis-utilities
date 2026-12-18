@@ -79,7 +79,7 @@ from dis_state import CVTERM, PROJECT
 # on the image. feat -> minor, everything else -> patch, in the same commit as
 # the change. Forgetting is survivable: ocbuild warns that the tag already
 # exists in the ImageStream rather than silently overwriting it.
-__version__ = "120.158.0"
+__version__ = "120.159.0"
 # Database
 DB = {}
 INSENSITIVE = Collation(locale='en', strength=CollationStrength.PRIMARY)
@@ -1374,6 +1374,299 @@ ACK_TAG_TERM = 'ack_tag'
 # and actions a holder then gets is decided per term (see curate_panel and
 # doi_edit); the gate only says "has some business here".
 CURATE_TERMS = (CURATOR_TERM, ACK_TAG_TERM)
+# The type of a jrc_tag entry that is a cost center: {name, code: {code,
+# active}, type}, the shape of a supervisory organization's entry with the
+# cost center's code in place of the organization's. Only the Curate tab
+# writes one. The programs that rewrite a DOI's tag list (update_tags.py,
+# convert_tag_codes.py) know the type by this same word and carry such an
+# entry over as it is.
+COST_CENTER_TYPE = 'cost_center'
+# The processing-history actions that name a cost center, code and all.
+COST_CENTER_ACTIONS = ('costcenter_added', 'costcenter_removed')
+# A cost center's name is a tag like any other and is shown to everyone. Its
+# code - the number, "CC12345" - is for curators and administrators to see and
+# for nobody else. A reader could come by the code in five places, and each
+# has its answer below:
+#   - the tag's entry on a DOI, in JSON: without_cost_center_codes, which
+#     generate_response applies to every answer
+#   - the note of the processing event that added or removed the tag:
+#     cost_center_event_note
+#   - the tag's own page: cost_center_rows is told whether to show it
+#   - a pipeline over a field the caller names: cost_center_code_stages
+#   - a filter the caller writes, which can find a code by what it matches
+#     without the answer ever showing one: guard_code_filter
+# A person's own cost center code, on a People record, is kept to the same
+# readers: people_record_for_reader.
+# tests/test_cost_center_access.py holds the list to account.
+NOT_COST_CENTER = {"type": {"$ne": COST_CENTER_TYPE}}
+# A DOI with no tags. Mongo reads a field that is not there as null, so such a
+# DOI meets "the code is null"; a test on the entries alone would lose it.
+NO_TAGS = {"jrc_tag.0": {"$exists": False}}
+# A caller's own filter may ask about a tag's code with these and no other
+# operators: each says what a code IS, so the same question can be put to the
+# tags that are not cost centers. A negation ("no tag has the code X") cannot
+# be put that way and is refused.
+CODE_FILTER_OPERATORS = {'$eq', '$in', '$regex', '$options', '$gt', '$gte', '$lt', '$lte'}
+# Operators that run code or describe a whole record, so a filter using one
+# cannot be checked for what it asks about a tag's code...
+OPAQUE_OPERATORS = ('$where', '$function', '$accumulator', '$jsonSchema')
+# ...and what an $expr may not mention, for the same reason.
+OPAQUE_WORDS = ('jrc_tag', '$$ROOT', '$$CURRENT', '$objectToArray', '$getField',
+                '$function', '$accumulator')
+
+
+def sees_cost_center_codes():
+    ''' Whether the caller may be shown a cost center's code
+
+        A curator or an administrator, signed in or presenting an API token
+        (current_user resolves both). Worked out once a request.
+        Keyword arguments:
+          None
+        Returns:
+          True or False
+    '''
+    if 'dis_sees_cost_center_codes' not in g:
+        g.dis_sees_cost_center_codes = bool({'admin', CURATOR_TERM}
+                                            & authorizations(current_user()))
+    return g.dis_sees_cost_center_codes
+
+
+def is_cost_center(tag):
+    ''' Whether a jrc_tag entry is a cost center
+        Keyword arguments:
+          tag: jrc_tag entry
+        Returns:
+          True or False
+    '''
+    return isinstance(tag, dict) and tag.get('type') == COST_CENTER_TYPE
+
+
+def cost_center_event_note(notes):
+    ''' The note of a cost center's processing event, without the code
+
+        _save_cost_center writes "added CC12345 (Shared Instrument Fund)", or
+        "added CC12345" for a cost center with no name. The name is kept; a
+        note in any other shape is not shown at all, since there is no telling
+        where in it a code is.
+        Keyword arguments:
+          notes: the event's note
+        Returns:
+          "added Shared Instrument Fund", or ""
+    '''
+    found = re.fullmatch(r"(added|removed) \S+ \((.*)\)", str(notes or ''), re.S)
+    return f"{found.group(1)} {found.group(2)}" if found else ''
+
+
+def without_cost_center_codes(data):
+    ''' Take cost center codes out of what is about to be sent as JSON, in place
+
+        The last check before a response leaves, for every route at once: a
+        route that returns whole DOI records has no other. A cost center's
+        entry keeps its name and type and loses its code (null, as a tag that
+        has no code already is), wherever in the answer the entry is; a
+        processing event that added or removed one keeps the name in its note.
+        Keyword arguments:
+          data: anything jsonify takes
+        Returns:
+          data
+    '''
+    if isinstance(data, dict):
+        if is_cost_center(data) and 'code' in data:
+            data['code'] = None
+        if data.get('action') in COST_CENTER_ACTIONS and 'notes' in data:
+            data['notes'] = cost_center_event_note(data['notes'])
+        for value in data.values():
+            if isinstance(value, (dict, list)):
+                without_cost_center_codes(value)
+    elif isinstance(data, list):
+        for item in data:
+            if isinstance(item, (dict, list)):
+                without_cost_center_codes(item)
+    return data
+
+
+def cost_center_code_stages():
+    ''' The stages to put at the head of a pipeline that reads a field the
+        caller chose
+
+        Such a pipeline can be pointed at a tag's code, at the tags, or at the
+        whole record. For everyone but a curator the cost center entries are
+        rewritten first, to their name and type alone. A DOI with no tags
+        still has none.
+        Keyword arguments:
+          None
+        Returns:
+          List of stages: none for a curator, one $addFields for everyone else
+    '''
+    if sees_cost_center_codes():
+        return []
+    entry = {"$cond": [{"$eq": ["$$tag.type", COST_CENTER_TYPE]},
+                       {"name": "$$tag.name", "type": "$$tag.type"},
+                       "$$tag"]}
+    return [{"$addFields": {"jrc_tag": {"$cond": [
+        {"$isArray": "$jrc_tag"},
+        {"$map": {"input": "$jrc_tag", "as": "tag", "in": entry}},
+        "$jrc_tag"]}}}]
+
+
+def _names_code(key, value):
+    ''' Whether a condition on jrc_tag from a caller's own filter asks about a
+        tag's code
+        Keyword arguments:
+          key: "jrc_tag", or a path under it ("jrc_tag.code.code")
+          value: the condition
+        Returns:
+          True if the path, or a key anywhere in the condition, is "code" or
+          leads through it
+    '''
+    def through_code(path):
+        return 'code' in str(path).split('.')
+
+    def inside(node):
+        if isinstance(node, dict):
+            return any(through_code(name) or inside(item) for name, item in node.items())
+        if isinstance(node, list):
+            return any(inside(item) for item in node)
+        return False
+    return through_code(key) or inside(value)
+
+
+def _code_tests(value):
+    ''' A condition on a tag's code, as the separate tests Mongo makes of it
+
+        On a path into a list each operator is a test of its own, and a
+        different entry may meet each: {"$gte": "A", "$lt": "B"} holds for a
+        DOI with one tag at or past A and another before B. $options is not a
+        test; it goes with its $regex.
+        Keyword arguments:
+          value: the condition: a value to equal, or operators
+        Returns:
+          List of tests, each a value or a one-operator condition
+    '''
+    if not isinstance(value, dict):
+        return [value]
+    tests = []
+    for operator, operand in value.items():
+        if operator == '$options':
+            continue
+        test = {operator: operand}
+        if operator == '$regex' and '$options' in value:
+            test['$options'] = value['$options']
+        tests.append(test)
+    return tests
+
+
+def _met_by_null(test):
+    ''' Whether a test of a tag's code is met by null, and so by a DOI that
+        has no tags at all (see NO_TAGS)
+        Keyword arguments:
+          test: from _code_tests
+        Returns:
+          True or False
+    '''
+    if not isinstance(test, dict):
+        return test is None
+    return any((operator in ('$eq', '$gte', '$lte') and operand is None)
+               or (operator == '$in' and isinstance(operand, list) and None in operand)
+               for operator, operand in test.items())
+
+
+def _guard_code_condition(key, value):
+    ''' One condition on a tag's code from a caller's own filter, for a caller
+        who may not see a cost center's
+
+        The answer is to be the one the filter gives as written, less what a
+        cost center's code adds to it. So each test is put to the entries that
+        are not cost centers on its own, as Mongo puts it to all the entries
+        on its own, and a test that null meets is still met by a DOI with no
+        tags. The caller's own $elemMatch asks about one entry and stays one.
+        Keyword arguments:
+          key: "jrc_tag", or a path under it ("jrc_tag.code.code")
+          value: the condition
+        Returns:
+          The condition to run in its place
+        Raises:
+          ValueError: the condition cannot be put to the tags that are not
+                      cost centers alone
+    '''
+    path = key[len('jrc_tag'):].lstrip('.')
+    if not path:
+        if isinstance(value, dict) and list(value) == ['$elemMatch'] \
+           and isinstance(value['$elemMatch'], dict):
+            return {"jrc_tag": {"$elemMatch": {"$and": [value['$elemMatch'],
+                                                        NOT_COST_CENTER]}}}
+    elif not any(part.isdigit() for part in path.split('.')):
+        asks = isinstance(value, dict) and value and value.get('$exists', True) \
+               and set(value) <= CODE_FILTER_OPERATORS | {'$exists'}
+        guarded = []
+        if asks or not isinstance(value, (dict, list)):
+            for test in _code_tests(value):
+                held = {"jrc_tag": {"$elemMatch": {"$and": [{path: test}, NOT_COST_CENTER]}}}
+                guarded.append({"$or": [held, NO_TAGS]} if _met_by_null(test) else held)
+        if len(guarded) == 1:
+            return guarded[0]
+        if guarded:
+            return {"$and": guarded}
+    raise ValueError(f"A filter on {key} may ask for a tag by its code, and nothing "
+                     "else about the code")
+
+
+def _guard_code_filter(node):
+    ''' A caller's own filter, or a part of one, for a caller who may not see
+        a cost center's code
+        Keyword arguments:
+          node: the filter, or a value inside it
+        Returns:
+          The filter to run in its place
+        Raises:
+          ValueError: see guard_code_filter
+    '''
+    if isinstance(node, list):
+        return [_guard_code_filter(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    kept = {}
+    conditions = []
+    for key, value in node.items():
+        if key in OPAQUE_OPERATORS:
+            raise ValueError(f"{key} is not accepted in a filter")
+        if key == '$expr':
+            text = json.dumps(value, default=str)
+            if any(word in text for word in OPAQUE_WORDS):
+                raise ValueError("$expr may not read tags or a whole record")
+            kept[key] = value
+        elif (key == 'jrc_tag' or str(key).startswith('jrc_tag.')) and _names_code(key, value):
+            conditions.append(_guard_code_condition(key, value))
+        else:
+            kept[key] = _guard_code_filter(value)
+    if not conditions:
+        return kept
+    if not kept and len(conditions) == 1:
+        return conditions[0]
+    return {"$and": ([kept] if kept else []) + conditions}
+
+
+def guard_code_filter(query):
+    ''' Make a caller's own Mongo filter safe to run
+
+        /doi/custom and /doiui/custom run a filter the caller wrote. A filter
+        can find a cost center's code without the answer ever showing one -
+        {"jrc_tag.code.code": {"$regex": "^CC1"}} says whether a DOI's cost
+        center starts that way - so for everyone but a curator each condition
+        on a tag's code is rewritten to hold for a tag that is not a cost
+        center, and a filter that cannot be rewritten (a negation, a position
+        in the list, an operator that runs code) is refused. A condition on a
+        tag's name or type runs as it was written: those are for everyone.
+        Keyword arguments:
+          query: the caller's filter
+        Returns:
+          The filter to run
+        Raises:
+          ValueError: the filter is refused; the message says why
+    '''
+    if sees_cost_center_codes():
+        return query
+    return _guard_code_filter(query)
 
 
 # Audit events live in the processing collection, the same append-only shape
@@ -2507,6 +2800,13 @@ def generate_response(result):
           JSON response
     '''
     result["rest"]["elapsed_time"] = str(timedelta(seconds=time() - app.config["START_TIME"]))
+    if not sees_cost_center_codes():
+        # Every data route answers through here, so this one check covers the
+        # routes that return whole DOI records as well as the ones that build
+        # their own answer. "rest" is about the request, not from the database.
+        for key, value in result.items():
+            if key != 'rest':
+                without_cost_center_codes(value)
     return jsonify(**result)
 
 
@@ -5969,21 +6269,24 @@ def cost_center_named(name):
         return None
 
 
-def cost_center_rows(center):
+def cost_center_rows(center, show_code):
     ''' The tag page's property rows for a cost center tag
 
         The code and status come from the cost_center collection. A tag whose
         cost center has been renamed since it was added no longer has an entry
-        under its name, and gets the type alone.
+        under its name, and gets the type alone. The code is for a curator or
+        an administrator; everyone gets the type and the status.
         Keyword arguments:
           center: from cost_center_named, or None
+          show_code: whether the reader may see the code
         Returns:
           HTML table rows
     '''
     html = "<tr><td>Tag type</td><td>Cost center</td></tr>"
     if not center:
         return html
-    html += f"<tr><td>Code</td><td>{escape(str(center.get('code') or ''))}</td></tr>"
+    if show_code:
+        html += f"<tr><td>Code</td><td>{escape(str(center.get('code') or ''))}</td></tr>"
     color, state = ('lime', 'Active') if center.get('active') else ('yellow', 'Inactive')
     html += f"<tr><td>Status</td><td><span style='color: {color};'>{state}</span></td></tr>"
     return html
@@ -6041,7 +6344,7 @@ def get_tag_details(tag):
     else:
         center = cost_center_named(tag)
         if center or COST_CENTER_TYPE in pdict:
-            html += cost_center_rows(center)
+            html += cost_center_rows(center, sees_cost_center_codes())
         else:
             html += f"<tr><td>Tag type</td><td>{tagtype}</td></tr>"
     html += tag_rrid_row(tag)
@@ -6410,7 +6713,9 @@ def _register_openapi_components(spec):
             "doi": {"type": "string"},
             "jrc_publishing_date": {"type": "string", "nullable": True},
             "tags": {"type": "array", "items": {"type": "object", "additionalProperties": True},
-                     "description": "All jrc_tag entries on the DOI (name, code, type)"},
+                     "description": "All jrc_tag entries on the DOI (name, code, type). A "
+                                    "cost center's code is null unless the caller is a "
+                                    "curator or an administrator"},
             "type": {"type": "string", "nullable": True},
             "subtype": {"type": "string", "nullable": True},
             "jrc_fulltext_url": {"type": "string", "nullable": True}}})
@@ -7522,7 +7827,13 @@ def show_dois_custom():
             schema:
               $ref: '#/components/schemas/DoiRecordList'
       '400':
-        description: No query supplied
+        description: >-
+          No query supplied, or a query that is not accepted. Unless the
+          caller is a curator or an administrator, a condition on a tag's code
+          (jrc_tag.code) is put to the tags that are not cost centers, and one
+          that cannot be (a negation, a position in the list), $where,
+          $function, $accumulator, $jsonSchema and an $expr that reads the
+          tags or the whole record are refused.
         content:
           application/json:
             schema:
@@ -7542,8 +7853,14 @@ def show_dois_custom():
     result['rest']['query'] = ipd['query']
     result['data'] = []
     print(ipd['query'])
+    # What the answer shows is seen to by generate_response; this is about
+    # what the filter itself can find out (see guard_code_filter).
     try:
-        rows = DB['dis'].dois.find(ipd['query'], {'_id': 0})
+        query = guard_code_filter(ipd['query'])
+    except ValueError as err:
+        raise InvalidUsage(str(err), 400) from err
+    try:
+        rows = DB['dis'].dois.find(query, {'_id': 0})
     except Exception as err:
         raise InvalidUsage(str(err), 500) from err
     if not rows:
@@ -8884,6 +9201,77 @@ def show_acknowledgement_metrics(limit=10):
                                          navbar=generate_navbar('Acknowledgements')))
 
 
+def tag_metrics_cost_centers(used, show_codes):
+    ''' The Cost centers tab of /tag_metrics
+
+        One row per cost center that DOIs carry, with the name the tags were
+        stored under, the cost center's standing on the list today, and counts
+        that open the DOIs. A curator or an administrator gets a Code column
+        as well; the code is put on the page for nobody else. The standing is
+        looked up by code for every reader, since names change, and that
+        lookup stays on the server.
+        Keyword arguments:
+          used: (code, name) -> {'Crossref': count, 'DataCite': count}
+          show_codes: whether the reader may see the codes
+        Returns:
+          HTML
+    '''
+    centers = _cost_centers()
+    note = ("<div style='color:#a8c4e0;font-size:0.82em;margin-bottom:8px;'>"
+            "The tags that are cost centers. They are added on a DOI&rsquo;s Curate tab."
+            + (" The Code column is shown to curators and administrators only."
+               if show_codes else "") + "</div>")
+    cards = [("Cost centers on DOIs", f"{len(used):,}"),
+             ("Cost center tags", f"{sum(sum(cnt.values()) for cnt in used.values()):,}")]
+    if centers is not None:
+        offered = sum(1 for rec in centers.values()
+                      if rec.get('active') and not rec.get('left_out'))
+        cards.append(("Offered for tagging", f"{offered:,}"))
+    head = stat_cards(cards, div_id='costcenter-stats') + note
+    if not used:
+        return head + "<div>No DOI carries a cost center tag.</div>"
+
+    def count_cell(cnt, name, source):
+        ''' A count that opens its DOIs, by the tag's name as on the Tags tab:
+            the page then holds no code whoever reads it. '''
+        if not cnt:
+            return f"{cnt:,}"
+        onclick = ("onclick='nav_post(\"jrc_tag.name\",\"" + str(escape(name))
+                   + "\",\"" + source + "\")'")
+        return f"<a href='#' {onclick}>{cnt:,}</a>"
+    trows = []
+    totals = {'Crossref': 0, 'DataCite': 0}
+    for (code, name), cnt in sorted(used.items(),
+                                    key=lambda item: (-sum(item[1].values()),
+                                                      item[0][1].lower())):
+        center = (centers or {}).get(code) or {}
+        if centers is None:
+            state = "&mdash;"
+        elif not center:
+            state = "<span style='color: yellow;'>Not on the list</span>"
+        elif not center.get('active'):
+            state = "<span style='color: yellow;'>Inactive</span>"
+        else:
+            state = "<span style='color: lime;'>Active</span>"
+        if center.get('name') and center['name'] != name:
+            state += f" &middot; now named {escape(center['name'])}"
+        for src in totals:
+            totals[src] += cnt[src]
+        link = f"<a href='/tag/{quote(name, safe='')}'>{escape(name)}</a>"
+        trows.append([safe(link), *([code] if show_codes else []), safe(state),
+                      safe(count_cell(cnt['Crossref'], name, 'Crossref')),
+                      safe(count_cell(cnt['DataCite'], name, 'DataCite')),
+                      f"{cnt['Crossref'] + cnt['DataCite']:,}"])
+    footer = [fcell('Total', colspan=3 if show_codes else 2),
+              fcell(f"{totals['Crossref']:,}", align='center'),
+              fcell(f"{totals['DataCite']:,}", align='center'),
+              fcell(f"{totals['Crossref'] + totals['DataCite']:,}", align='center')]
+    return head + render_table(['Cost center', *(['Code'] if show_codes else []), 'Status',
+                                'Crossref', 'DataCite', 'Total'],
+                               trows, table_id='costcentertable',
+                               css='tablesorter numbers-scroll', footer=footer)
+
+
 @app.route('/tag_metrics/<int:limit>')
 @app.route('/tag_metrics')
 def show_tag_metrics(limit=15):
@@ -8891,8 +9279,9 @@ def show_tag_metrics(limit=15):
         (Janelia author affiliation/lab/project tags; external_dois carry none).
         Tabs: Tags (per-tag Crossref/DataCite counts + top-tags chart), By year
         (tagging coverage + tagged-DOI volume by publishing year), Trends (per-tag
-        heat maps by year, one per registrar), and Co-tagged (which tags share
-        DOIs - top pairs table + a tag x tag co-occurrence heat map). A shared
+        heat maps by year, one per registrar), Co-tagged (which tags share
+        DOIs - top pairs table + a tag x tag co-occurrence heat map) and Cost
+        centers (the tags that are cost centers; see tag_metrics_cost_centers). A shared
         coverage header and an actionable untagged-DOIs callout sit above the tabs.
         Keyword arguments:
           limit: top-N limit for the top-tags chart and heat maps
@@ -8912,11 +9301,15 @@ def show_tag_metrics(limit=15):
             tag = coll.count_documents({"jrc_obtained_from": src,
                                         "jrc_tag.0": {"$exists": True}})
             cov[src] = (tag, tot - tag, tot)
-        # Per-tag Crossref/DataCite counts
+        # Per-tag Crossref/DataCite counts. Grouped by type and code as well,
+        # so the cost centers among them can be told from the rest and from
+        # each other.
         agg = list(coll.aggregate([{"$match": {"jrc_tag.0": {"$exists": True}}},
                                    {"$unwind": "$jrc_tag"},
                                    {"$group": {"_id": {"name": "$jrc_tag.name",
-                                                       "src": "$jrc_obtained_from"},
+                                                       "src": "$jrc_obtained_from",
+                                                       "type": "$jrc_tag.type",
+                                                       "code": "$jrc_tag.code.code"},
                                                "count": {"$sum": 1}}}]))
         yr = {"$substr": ["$jrc_publishing_date", 0, 4]}
         yagg = list(coll.aggregate([
@@ -8975,13 +9368,20 @@ def show_tag_metrics(limit=15):
             "&ndash; " + buttons + "</div>")
     # ----- Tags tab: per-tag table + top-tags chart -----
     tags = {}
+    # The cost centers among the tags, by (code, name), for the Cost centers tab.
+    centers = {}
     for row in agg:
         name = row['_id'].get('name')
         if not name:
             continue
-        entry = tags.setdefault(name, {'Crossref': 0, 'DataCite': 0})
+        counted = [tags.setdefault(name, {'Crossref': 0, 'DataCite': 0})]
+        if row['_id'].get('type') == COST_CENTER_TYPE:
+            counted.append(centers.setdefault((str(row['_id'].get('code') or ''), name),
+                                              {'Crossref': 0, 'DataCite': 0}))
         if row['_id'].get('src') in ('Crossref', 'DataCite'):
-            entry[row['_id']['src']] += row['count']
+            for entry in counted:
+                entry[row['_id']['src']] += row['count']
+    center_names = {name for _, name in centers}
     trows = []
     row_classes = []
     active = 0
@@ -9011,6 +9411,8 @@ def show_tag_metrics(limit=15):
                 active += 1
             else:
                 org = "<span style='color: yellow;'>Inactive</span>"
+        elif name in center_names:
+            org = "<span style='color: #8ecbff;'>Cost center</span>"
         else:
             org = "<span style='color: red;'>No</span>"
         link = f"<a href='/tag/{quote(name, safe='')}'>{escape(name)}</a>"
@@ -9219,20 +9621,20 @@ def show_tag_metrics(limit=15):
                   + (pair_table if prows else "<div>No co-tagged DOIs.</div>")
                   + "<br>" + cooccur_chartdiv)
     # ----- tabs -----
+    # The Cost centers tab is for everyone, as the names are; only its Code
+    # column depends on who is reading.
+    panes = [('tags', 'Tags', tags_body), ('byyear', 'By year', byyear_body),
+             ('trends', 'Trends', trends_body), ('cotag', 'Co-tagged', cotag_body),
+             ('costcenters', 'Cost centers',
+              tag_metrics_cost_centers(centers, sees_cost_center_codes()))]
     active_tab = request.args.get('tab')
-    if active_tab not in ('tags', 'byyear', 'trends', 'cotag'):
+    if active_tab not in [key for key, _, _ in panes]:
         active_tab = 'tags'
 
     tabs = ('<ul class="nav nav-tabs" role="tablist">'
-            + tab_button('tags', 'Tags', active_tab == 'tags')
-            + tab_button('byyear', 'By year', active_tab == 'byyear')
-            + tab_button('trends', 'Trends', active_tab == 'trends')
-            + tab_button('cotag', 'Co-tagged', active_tab == 'cotag')
+            + ''.join(tab_button(key, label, active_tab == key) for key, label, _ in panes)
             + '</ul><div class="tab-content">'
-            + tab_pane('tags', tags_body, active_tab == 'tags')
-            + tab_pane('byyear', byyear_body, active_tab == 'byyear')
-            + tab_pane('trends', trends_body, active_tab == 'trends')
-            + tab_pane('cotag', cotag_body, active_tab == 'cotag')
+            + ''.join(tab_pane(key, body, active_tab == key) for key, _, body in panes)
             + '</div>')
     seealso = see_also([("DOI metrics", "/dois_metrics"),
                         ("Acknowledgements", "/acknowledgement_metrics"),
@@ -11212,9 +11614,14 @@ def get_processing_events(doi):
     events = [evt for evt in (rec.get('processes') or []) if isinstance(evt, dict)]
     if not events:
         return ""
+    show_codes = sees_cost_center_codes()
     rows = []
     for evt in sorted(events, key=lambda e: str(e.get('timestamp') or '')):
         stamp = str(evt.get('timestamp') or '')
+        notes = evt.get('notes') or ''
+        if evt.get('action') in COST_CENTER_ACTIONS and not show_codes:
+            # The note names the cost center by code and name; the name stays.
+            notes = cost_center_event_note(notes)
         # Stored as an ISO 8601 string with microseconds. Show it to the second,
         # but sort on a digits-only YYYYMMDDHHMMSS key: tablesorter picks a column
         # parser by testing the sort value, and its shortDate test is unanchored,
@@ -11224,7 +11631,7 @@ def get_processing_events(doi):
                           sort=re.sub(r'\D', '', stamp)[:14]),
                      evt.get('action') or '', evt.get('program') or '',
                      evt.get('version') or '', user_display_name(evt.get('user')),
-                     evt.get('notes') or ''])
+                     notes])
     return f"<h4>Processing events ({len(rows):,})</h4>" \
            + render_table(['Timestamp', 'Action', 'Program', 'Version', 'User', 'Notes'],
                           rows, table_id='processing-events',
@@ -12031,6 +12438,12 @@ def curate_panel(doi, row, authors=None, pending=None, held=None):
              "<code>jrc_tag</code>, under the cost center's name, with the type "
              "<code>cost_center</code> and its code, and is shown like any tag: on "
              "the DOI's Author tags tab, on its own tag page and in the tag counts. "
+             "<b>The name is for everyone; the code is shown to curators and "
+             "administrators only.</b> Anyone else, signed in or not, sees a cost "
+             "center tag without its code: here, on the tag's page, on the "
+             "Processing tab, in Tag metrics (which has a Cost centers tab) and in "
+             "API answers, and a search of their own on a tag's code passes over "
+             "cost centers. "
              "They are added and removed here only, from a list of their own: no "
              "nightly program adds or removes them, and they play no part in "
              "acknowledgement tagging. Only active cost centers at Janelia are "
@@ -12811,13 +13224,6 @@ DERIVED_DEFAULT_TAGS = ('AI Initiative', 'Janelia Experimental Technology (jET)'
 # The Curate tab's collapsible sections, keyed by the prefix of the actions
 # that belong to them (newsletter_set -> newsletter, tag_add -> tag, ...).
 CURATE_SECTIONS = ('newsletter', 'ack', 'acktag', 'tag', 'costcenter', 'author')
-# The type of a jrc_tag entry that is a cost center: {name, code: {code,
-# active}, type}, the shape of a supervisory organization's entry with the
-# cost center's code in place of the organization's. Only the Curate tab
-# writes one. The programs that rewrite a DOI's tag list (update_tags.py,
-# convert_tag_codes.py) know the type by this same word and carry such an
-# entry over as it is.
-COST_CENTER_TYPE = 'cost_center'
 # Where the curators are. "Today" for the newsletter date is computed here,
 # not in the server's zone (UTC in production).
 CURATION_TZ = 'America/New_York'
@@ -14847,6 +15253,11 @@ def show_grouped_dois(field, unwind=None):
                ])
     if unwind:
         payload.insert(0, {"$unwind": f"${unwind}"})
+    # The caller named the field, so this page can be pointed at a tag's code,
+    # by its own path or by one that takes in the whole record ("$ROOT" in the
+    # address groups on "$$ROOT"). Always, then, and not only when the tags are
+    # named: there are no stages to add for a curator.
+    payload[:0] = cost_center_code_stages()
     try:
         rows = DB['dis'].dois.aggregate(payload)
     except Exception as err:
@@ -16697,6 +17108,14 @@ def show_doiui_custom(year='All'):
         payload = ipd['query']
         ipd['field'] = "_".join(list(payload.keys()))
         ptitle = ''
+    # Both forms run a filter the caller chose, a field and value or a whole
+    # query, so both are held to what the caller may ask about a tag's code.
+    try:
+        payload = guard_code_filter(payload)
+    except ValueError as err:
+        return render_template('error.html', urlroot=request.url_root,
+                               title=render_warning("This filter cannot be run"),
+                               message=str(err))
     if year != 'All':
         payload['jrc_publishing_date'] = {"$regex": "^"+ year}
     try:
@@ -28243,6 +28662,26 @@ PEOPLE_SECTIONS = (
     ('Contact', ('email', 'phone1', 'phone1Type', 'phone2', 'phone2Type', 'fax')),
     ('Dates', ('hireDate', 'terminationDate', 'contingentWorkerEndDate', 'modifiedOn')),
     ('Identifiers', ('userId', 'userIdO365')))
+# The People field that holds a person's cost center code. It is for the
+# readers a cost center tag's code is for (sees_cost_center_codes); the cost
+# center's name, ccDescr, is for everyone.
+PEOPLE_COST_CENTER_CODE = 'costCenter'
+
+
+def people_record_for_reader(rec):
+    ''' A People record as the reader may see it
+
+        Without the cost center code, unless the reader is a curator or an
+        administrator. A copy, so that the record is as it came for anything
+        else that holds it.
+        Keyword arguments:
+          rec: People record dict
+        Returns:
+          The record, or a copy without the cost center code
+    '''
+    if sees_cost_center_codes():
+        return rec
+    return {key: val for key, val in rec.items() if key != PEOPLE_COST_CENTER_CODE}
 
 
 def _people_record_html(rec):
@@ -28298,7 +28737,9 @@ def peoplerec(eid):
     '''
     Show a single People record
     Browsers (Accept: text/html) get the HTML page; other clients get the HHMI People
-    record as JSON (employeeId and managerId omitted).
+    record as JSON (employeeId and managerId omitted). The cost center code
+    (costCenter) is left out of both unless the caller is a curator or an
+    administrator.
     ---
     tags:
       - People
@@ -28347,6 +28788,9 @@ def peoplerec(eid):
                                    title=render_warning(f"Could not find People record for {eid}"),
                                    message="No record found")
         raise InvalidUsage(f"Could not find People record for {eid}", 404)
+    # Before either form is made: the page and the JSON answer are both
+    # written from what is left.
+    rec = people_record_for_reader(rec)
     if expected == 'json':
         for field in ['employeeId', 'managerId']:
             rec.pop(field, None)

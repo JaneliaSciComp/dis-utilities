@@ -1502,16 +1502,25 @@ def test_the_tag_page_says_a_tag_is_a_cost_center_with_its_code_and_status():
     # By name, as tags go; and never one that is left out of tagging, whose
     # name on a tag means the lab, organization or project instead.
     assert asked == [{'name': 'Shared Instrument Fund', 'left_out': {'$exists': False}}]
-    rows = ns['cost_center_rows'](center)
+    # For a curator or an administrator: the type, the code and the status.
+    rows = ns['cost_center_rows'](center, True)
     assert rows == ("<tr><td>Tag type</td><td>Cost center</td></tr>"
                     "<tr><td>Code</td><td>CC10070</td></tr>"
                     "<tr><td>Status</td><td><span style='color: lime;'>Active</span></td></tr>")
-    closed = ns['cost_center_rows']({'code': 'CC<1>', 'name': 'Old Program', 'active': False})
+    # For everyone else: the same without the code, which is theirs alone
+    # (tests/test_cost_center_access.py has the rule).
+    rows = ns['cost_center_rows'](center, False)
+    assert rows == ("<tr><td>Tag type</td><td>Cost center</td></tr>"
+                    "<tr><td>Status</td><td><span style='color: lime;'>Active</span></td></tr>")
+    closed = ns['cost_center_rows']({'code': 'CC<1>', 'name': 'Old Program', 'active': False},
+                                    True)
     assert "<td>CC&lt;1&gt;</td>" in closed
     assert "<span style='color: yellow;'>Inactive</span>" in closed
     # A tag whose cost center was renamed after it was added has no entry
     # under its name: the type alone.
-    assert ns['cost_center_rows'](None) == "<tr><td>Tag type</td><td>Cost center</td></tr>"
+    for show_code in (True, False):
+        assert ns['cost_center_rows'](None, show_code) == \
+            "<tr><td>Tag type</td><td>Cost center</td></tr>"
 
 
 def test_the_tag_page_survives_an_unreadable_cost_center_collection():
@@ -1525,7 +1534,7 @@ def test_the_tag_page_asks_after_a_supervisory_organization_first():
     order = [details.index("if tag in orgs:"),
              details.index("center = cost_center_named(tag)"),
              details.index("if center or COST_CENTER_TYPE in pdict:"),
-             details.index("html += cost_center_rows(center)")]
+             details.index("html += cost_center_rows(center, sees_cost_center_codes())")]
     assert order == sorted(order)
 
 

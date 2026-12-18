@@ -160,6 +160,8 @@ A cost center a curator adds there is a tag like any other: an entry in *jrc_tag
 ```
 Only the Curate tab adds or removes one. The programs that write a DOI's whole tag list (*update_tags.py*, *convert_tag_codes.py*) carry such an entry over as it is.
 
+**Who sees the code.** A cost center's name is shown to everyone, like any tag's. Its code is shown to curators and administrators only. For every other reader of the web application, signed in or not, the code is left off the tag's page, the Processing tab and the Tag metrics page (whose "Cost centers" tab lists the cost centers on DOIs), and is null in API answers; a filter a caller writes for */doi/custom* or */doiui/custom* that asks about a tag's code passes over cost centers, and one that cannot be answered that way (a negation, a position in the list, `$where`) is refused. The same readers are the only ones shown a person's cost center code on a People record (*/peoplerec*), as a page or as JSON; the cost center's name is there for everyone. A program that reads *jrc_tag* straight from the database gets the codes: anything it shows or sends to people who are not curators should give a cost center's name and not its code.
+
 Only cost centers at Janelia Research Campus are kept, the inactive ones included, so that a cost center on an old DOI still has a name after it is closed. An entry looks like this:
 ```
     {"code": "CC10010", "name": "Shared Instrument Fund", "active": true, "updated": ...}
