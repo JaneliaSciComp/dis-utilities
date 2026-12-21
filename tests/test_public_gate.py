@@ -58,9 +58,12 @@ def test_the_switch_is_read_once_from_the_environment():
 # --- what stays public ------------------------------------------------------------
 
 def test_the_public_set_is_exactly_the_sign_in_pages_probe_robots_and_static():
-    match = re.search(r"PUBLIC_ENDPOINTS = frozenset\(\{(.*?)\}\)", SOURCE)
-    names = {n.strip(" '") for n in match.group(1).split(',')}
-    assert names == {'login', 'logout', 'healthz', 'robots', 'static'}
+    match = re.search(r"PUBLIC_ENDPOINTS = frozenset\(\{(.*?)\}\)", SOURCE, re.S)
+    names = {n.strip(" \n'") for n in match.group(1).split(',')}
+    # orcid_login and orcid_callback are the two halves of the orcid.org round
+    # trip: an anonymous person has to reach both to become a signed-in one.
+    assert names == {'login', 'logout', 'orcid_login', 'orcid_callback', 'healthz',
+                     'robots', 'static'}
     # Every declared endpoint is a real view (static is Flask's own).
     for name in names - {'static'}:
         assert name in _FUNCS, f"PUBLIC_ENDPOINTS names {name}, which has no view"

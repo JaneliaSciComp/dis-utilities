@@ -26,7 +26,7 @@ import sys
 import unicodedata
 from time import sleep, time
 from types import SimpleNamespace
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 from zoneinfo import ZoneInfo
 import concurrent.futures
 import dateutil.parser
@@ -79,7 +79,7 @@ from dis_state import CVTERM, PROJECT
 # on the image. feat -> minor, everything else -> patch, in the same commit as
 # the change. Forgetting is survivable: ocbuild warns that the tag already
 # exists in the ImageStream rather than silently overwriting it.
-__version__ = "120.159.0"
+__version__ = "120.160.0"
 # Database
 DB = {}
 INSENSITIVE = Collation(locale='en', strength=CollationStrength.PRIMARY)
@@ -599,6 +599,28 @@ LOGIN_ATTEMPT_COLLECTION = 'login_attempts'
 LOGIN_ATTEMPT_WINDOW = 15 * 60
 LOGIN_ATTEMPTS_PER_ADDRESS = 30
 LOGIN_ATTEMPTS_PER_ID = 10
+# Sign in through orcid.org (/login/orcid), beside the interim password form.
+# OAuth 2.0 authorization code flow with the /authenticate scope: the person
+# proves they own an iD to ORCID, ORCID hands the iD back in the token response,
+# and the roster decides whether that iD may sign in. The redirect is the
+# person's own browser going to ORCID and coming back, so dis.int does not have
+# to be reachable from the internet; the one server-to-server call is the token
+# exchange, which needs this pod to reach orcid.org over HTTPS.
+#
+#   ORCID_CLIENT_ID, ORCID_CLIENT_SECRET   from orcid.org/developer-tools (the
+#                                          sandbox has its own, separate pair)
+#   DIS_ORCID_ENV                          'sandbox' (the default) or 'production'.
+#                                          Production has to be named on purpose.
+#   DIS_ORCID_REDIRECT_URI                 optional; must equal the URI registered
+#                                          with ORCID. Otherwise built from the
+#                                          request, which is right behind ProxyFix.
+#
+# A SANDBOX iD is not a production iD: a sandbox account will never be on the
+# roster, so the sandbox proves the flow and the roster check refuses the iD.
+ORCID_HOSTS = {'sandbox': 'https://sandbox.orcid.org', 'production': 'https://orcid.org'}
+ORCID_OAUTH_KEY = 'orcid_oauth'
+ORCID_OAUTH_SCOPE = '/authenticate'
+ORCID_OAUTH_TIMEOUT = 10
 
 
 def _signin_required(raw):
@@ -618,9 +640,10 @@ def _signin_required(raw):
 REQUIRE_SIGNIN = _signin_required(os.environ.get('DIS_REQUIRE_SIGNIN'))
 # What answers an anonymous request when REQUIRE_SIGNIN is on, by Flask
 # endpoint name. The sign-in pages themselves, the probe and robots routes,
-# and static files; the ORCID callback joins this set when it exists. Public is
+# and static files, and the two halves of the ORCID round trip. Public is
 # the exception you declare: a new route is gated the day it is written.
-PUBLIC_ENDPOINTS = frozenset({'login', 'logout', 'healthz', 'robots', 'static'})
+PUBLIC_ENDPOINTS = frozenset({'login', 'logout', 'orcid_login', 'orcid_callback', 'healthz',
+                              'robots', 'static'})
 
 
 def may_sign_in(person):
@@ -2236,6 +2259,235 @@ your ORCID credentials rather than one assigned here.</p>"""
     if retry_after:
         response.headers['Retry-After'] = str(retry_after)
     return response
+
+
+def orcid_oauth_config():
+    ''' The ORCID OAuth client settings, or None if sign-in through ORCID is off
+        Keyword arguments:
+          None
+        Returns:
+          dict of client_id, client_secret, host and env, or None
+    '''
+    client_id = os.environ.get('ORCID_CLIENT_ID', '').strip()
+    secret = os.environ.get('ORCID_CLIENT_SECRET', '').strip()
+    env = os.environ.get('DIS_ORCID_ENV', 'sandbox').strip().lower()
+    if not client_id or not secret or env not in ORCID_HOSTS:
+        return None
+    return {"client_id": client_id, "client_secret": secret,
+            "host": ORCID_HOSTS[env], "env": env}
+
+
+def orcid_redirect_uri():
+    ''' The callback address ORCID sends the browser back to
+        Keyword arguments:
+          None
+        Returns:
+          URL string; it must match the one registered with ORCID exactly
+    '''
+    return os.environ.get('DIS_ORCID_REDIRECT_URI', '').strip() \
+           or url_for('orcid_callback', _external=True)
+
+
+def orcid_authorize_url(cfg, state):
+    ''' The orcid.org page that asks the person to sign in
+        Keyword arguments:
+          cfg: settings from orcid_oauth_config
+          state: one-time value to check on the way back
+        Returns:
+          URL string
+    '''
+    query = urlencode({"client_id": cfg['client_id'], "response_type": "code",
+                       "scope": ORCID_OAUTH_SCOPE, "redirect_uri": orcid_redirect_uri(),
+                       "state": state})
+    return f"{cfg['host']}/oauth/authorize?{query}"
+
+
+def orcid_exchange_code(cfg, code):
+    ''' Trade the one-time code for the iD ORCID has authenticated
+        The iD comes from ORCID's own token response, over TLS, in answer to a
+        request carrying our client secret - nothing the browser sent is
+        trusted for it.
+        Keyword arguments:
+          cfg: settings from orcid_oauth_config
+          code: authorization code from the callback
+        Returns:
+          (orcid iD, None) or (None, reason)
+    '''
+    try:
+        resp = requests.post(f"{cfg['host']}/oauth/token",
+                             data={"client_id": cfg['client_id'],
+                                   "client_secret": cfg['client_secret'],
+                                   "grant_type": "authorization_code", "code": code,
+                                   "redirect_uri": orcid_redirect_uri()},
+                             headers={"Accept": "application/json"},
+                             timeout=ORCID_OAUTH_TIMEOUT)
+    except requests.RequestException as err:
+        # Only the exception's type is reported: the call is a POST, so no secret
+        # is in a URL, but there is no reason to echo anything else either.
+        return None, f"could not reach {cfg['host']}: {type(err).__name__}"
+    if resp.status_code != 200:
+        return None, f"{cfg['host']} answered {resp.status_code}"
+    try:
+        orcid = str(resp.json().get('orcid') or '').strip()
+    except ValueError:
+        return None, "the token response was not JSON"
+    if not ORCID_RE.match(orcid):
+        return None, "the token response carried no ORCID iD"
+    return orcid, None
+
+
+def roster_signin_decision(orcid):
+    ''' Whether the roster lets this iD in, and if not, why
+        The same conditions current_user() applies on every request, so a
+        sign-in is refused here for exactly the reasons it would be ended there.
+        Keyword arguments:
+          orcid: ORCID iD authenticated by orcid.org
+        Returns:
+          (orcid document, None), or (None, 'unavailable' | 'ambiguous' |
+          'unknown' | 'refused')
+    '''
+    try:
+        matches = list(DB['dis'].orcid.find({"orcid": orcid}).limit(2))
+    except Exception:
+        return None, 'unavailable'
+    if len(matches) > 1:
+        return None, 'ambiguous'
+    if not matches:
+        return None, 'unknown'
+    if not may_sign_in(matches[0]):
+        return None, 'refused'
+    return matches[0], None
+
+
+def _orcid_signin_page(title, message, status):
+    ''' The error page for a failed ORCID sign-in
+        Keyword arguments:
+          title: heading
+          message: what happened and what to do
+          status: HTTP status
+        Returns:
+          Flask response
+    '''
+    # Every message passed in is written here with its dynamic parts already
+    # escape()d, so the finished string is trusted HTML (see Safe).
+    return make_response(render_template('error.html', urlroot=request.url_root,
+                                         title=render_warning(title), message=safe(message)),
+                         status)
+
+
+@app.route('/login/orcid')
+def orcid_login():
+    '''
+    Sign in with orcid.org: send the browser to ORCID
+    ---
+    tags:
+      - Navigation
+    responses:
+      '302':
+        description: Redirected to orcid.org to authenticate
+      '503':
+        description: ORCID sign-in is not configured
+    '''
+    cfg = orcid_oauth_config()
+    if not app.secret_key or not cfg:
+        return _orcid_signin_page(
+            "ORCID sign-in unavailable",
+            "Sign-in through orcid.org is not configured on this server.", 503)
+    state = secrets.token_urlsafe(24)
+    # Held in the signed session cookie, which the callback (a top-level GET
+    # from orcid.org, so SameSite=Lax sends it) reads once and discards.
+    session[ORCID_OAUTH_KEY] = {"state": state,
+                                "next": _safe_next(request.values.get('next'))}
+    return redirect(orcid_authorize_url(cfg, state))
+
+
+@app.route('/login/orcid/callback')
+def orcid_callback():
+    '''
+    Sign in with orcid.org: where ORCID sends the browser back
+    ---
+    tags:
+      - Navigation
+    parameters:
+      - in: query
+        name: code
+        schema:
+          type: string
+        description: One-time authorization code from ORCID
+      - in: query
+        name: state
+        schema:
+          type: string
+        description: Value issued by /login/orcid
+    responses:
+      '302':
+        description: Signed in, redirected onward
+      '400':
+        description: The sign-in could not be verified
+      '403':
+        description: Authenticated by ORCID but not permitted by the roster
+    '''
+    cfg = orcid_oauth_config()
+    if not app.secret_key or not cfg:
+        return _orcid_signin_page(
+            "ORCID sign-in unavailable",
+            "Sign-in through orcid.org is not configured on this server.", 503)
+    # Popped, so a callback URL cannot be replayed against the same session.
+    pending = session.pop(ORCID_OAUTH_KEY, None)
+    if not isinstance(pending, dict) or not pending.get('state') \
+       or not secrets.compare_digest(str(pending['state']), request.args.get('state', '')):
+        return _orcid_signin_page(
+            "Sign-in could not be verified",
+            "This sign-in was not started from this browser, or it took too long. "
+            f"<a href='{escape(url_for('orcid_login'))}'>Start again</a>.", 400)
+    nxt = _safe_next(pending.get('next'))
+    if request.args.get('error'):
+        # access_denied is the person pressing Deny on ORCID's page.
+        print(f"ORCID sign-in not completed: {request.args.get('error')}")
+        return _orcid_signin_page(
+            "Sign-in not completed",
+            "orcid.org did not complete the sign-in. "
+            f"<a href='{escape(url_for('orcid_login', next=nxt))}'>Try again</a>.", 400)
+    code = request.args.get('code', '')
+    if not code:
+        return _orcid_signin_page("Sign-in could not be verified",
+                                  "orcid.org returned no authorization code.", 400)
+    orcid, why = orcid_exchange_code(cfg, code)
+    if not orcid:
+        print(f"ORCID sign-in FAILED: {why}")
+        return _orcid_signin_page(
+            "Sign-in failed",
+            "DIS could not complete the sign-in with orcid.org. Please try again in a "
+            "few minutes.", 502)
+    person, refusal = roster_signin_decision(orcid)
+    if refusal:
+        print(f"ORCID sign-in REFUSED ({refusal}) for {orcid} from {request.remote_addr}")
+        if refusal == 'unavailable':
+            return _orcid_signin_page("Sign-in unavailable",
+                                      "The roster could not be read. Please try again.", 503)
+        if refusal == 'ambiguous':
+            return _orcid_signin_page(
+                "Could not identify you",
+                "More than one person on the Janelia roster carries the ORCID iD you "
+                "signed in with, so we cannot tell which of them you are. Please ask "
+                "for the duplicate roster records to be corrected.", 409)
+        if refusal == 'unknown':
+            return _orcid_signin_page(
+                "ORCID iD not recognized",
+                f"orcid.org confirmed you as <strong>{escape(orcid)}</strong>, but that "
+                "iD is not on the Janelia roster. If this is your iD and you work at "
+                "Janelia, contact DIS so it can be added to your record.", 403)
+        return _orcid_signin_page(
+            "No access",
+            f"orcid.org confirmed you as <strong>{escape(orcid)}</strong>, but this iD "
+            "no longer has access. Please contact DIS.", 403)
+    session.clear()
+    session[RESTRICTED_SESSION_KEY] = orcid
+    session.permanent = False
+    _refresh_photo(person)
+    print(f"Sign-in via orcid.org ({cfg['env']}): {orcid} ({display_person_name(person)}) "
+          f"from {request.remote_addr}")
+    return redirect(nxt)
 
 
 def _issue_api_token(person):
