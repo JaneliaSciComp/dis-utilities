@@ -166,6 +166,41 @@ Note that cookies are scoped by host and **ignore the port**, so two local
 instances sharing a secret share sessions — another reason the private window is
 the only trustworthy check.
 
+## Signing in through orcid.org (`/login/orcid`)
+
+A second path, beside the password form, that proves the iD to ORCID itself.
+It is off until `ORCID_CLIENT_ID` and `ORCID_CLIENT_SECRET` are set.
+
+```bash
+export ORCID_CLIENT_ID=APP-XXXXXXXXXXXXXXXX
+export ORCID_CLIENT_SECRET=...
+export DIS_ORCID_ENV=sandbox          # the default; 'production' must be named
+export DIS_ORCID_REDIRECT_URI=https://dis.int.janelia.org/login/orcid/callback   # optional
+```
+
+Register the client at orcid.org/developer-tools (sandbox.orcid.org has its own,
+separate registration) with the callback URL above as its redirect URI. Public
+API credentials belong to the person who registers them, so use an account the
+project can hand on.
+
+How it works: the browser goes to ORCID and comes back with a one-time code, so
+the site does not need to be reachable from the internet; the pod then trades
+the code for the iD with one HTTPS call to ORCID, so it does need to reach
+`orcid.org` (or `sandbox.orcid.org`). The iD is taken from ORCID's token
+response, never from the browser. The roster then decides, by the same rules
+`current_user()` applies on every request: the iD must be on exactly one `orcid`
+record, and `may_sign_in()` must pass.
+
+**A sandbox iD is not a production iD.** Sandbox accounts are separate and will
+never be on the roster, so a sandbox sign-in ends on "ORCID iD not recognized",
+which names the iD ORCID returned. That proves the round trip. To see a full
+sign-in against the sandbox, add a throwaway `orcid` record carrying that
+sandbox iD to a development database.
+
+Logged as `Sign-in via orcid.org (sandbox): <iD> (<name>)`, with
+`ORCID sign-in REFUSED (unknown|ambiguous|refused|unavailable)` and
+`ORCID sign-in FAILED: <why>` for the rest.
+
 ## The audit trail
 
 Every attempt is logged:
