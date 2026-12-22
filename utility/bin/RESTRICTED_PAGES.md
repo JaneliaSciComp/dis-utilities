@@ -201,6 +201,33 @@ Logged as `Sign-in via orcid.org (sandbox): <iD> (<name>)`, with
 `ORCID sign-in REFUSED (unknown|ambiguous|refused|unavailable)` and
 `ORCID sign-in FAILED: <why>` for the rest.
 
+### Switching from the sandbox to production
+
+1. **Register a production client** at orcid.org/developer-tools with
+   `https://dis.int.janelia.org/login/orcid/callback` as the redirect URI. The
+   match is exact, and production requires HTTPS. Register it under an account
+   the project can hand on.
+2. **Check the pods reach `orcid.org`.** The sandbox test proves a different
+   host. From a running pod, any HTTPS request to `https://orcid.org` that
+   returns a status code (not a timeout) is enough.
+3. **Replace the four settings** in the `dis-utilities-secrets` Secret:
+   `ORCID_CLIENT_ID` and `ORCID_CLIENT_SECRET` (the production pair),
+   `DIS_ORCID_ENV=production`, and the same `DIS_ORCID_REDIRECT_URI`. Never put
+   them in `api/build/secrets.yaml`; re-applying that file would drop them.
+4. **Restart both replicas.** Environment variables are read at pod start.
+5. **Check `/login/orcid`** redirects to `https://orcid.org/oauth/authorize`
+   (not `sandbox.orcid.org`), then sign in as someone on the roster.
+6. **Remove the sandbox roster record** and the sandbox credentials. A sandbox
+   iD on the production roster is the one way a sandbox account could sign in
+   as a real record.
+
+On 2026-12-22 every `orcid` value on the roster was checked: all 992 of them are
+strings in ORCID's own format (`0000-0000-0000-000X`) with a valid check digit,
+so none can be silently unmatchable by the exact-equality lookup.
+
+To turn ORCID sign-in off again, remove `ORCID_CLIENT_ID` from the Secret and
+restart; both routes then return 503 and `/login` is unaffected.
+
 ## The audit trail
 
 Every attempt is logged:
