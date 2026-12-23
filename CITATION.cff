@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: If you use this software, please cite it using the metadata from this file.
+title: dis-utilities
+authors:
+- family-names: Svirskas
+  given-names: Rob
+  affiliation: Janelia Research Campus, Howard Hughes Medical Institute
+  orcid: https://orcid.org/0000-0001-8374-6008
+- family-names: Scarlett
+  given-names: Virginia
+  orcid: https://orcid.org/0000-0002-4156-2849
+abstract: Utilities for Data and Information Services
+version: v1.0.0
+date-released: '2026-12-23'
+repository-code: https://github.com/JaneliaSciComp/dis-utilities
+license: BSD-3-Clause
