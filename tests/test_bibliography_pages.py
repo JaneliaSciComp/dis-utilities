@@ -44,7 +44,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RESPONDER_PATH = ROOT / 'api' / 'dis_responder.py'
 # What the page uses of dis_responder's own, taken as it stands
 EXTRAS = ('CITATION_STYLE_LABELS', 'CFF_HINT', 'ORCID_RE', 'journal_or_preprint',
-          'merge_roster_records')
+          'merge_roster_records', 'is_version', 'is_zenodo_version')
 LIBRARY = 'library@example.org'
 # Who the page says is asking, when it asks a registrar (dis_responder's _SOURCE_UA)
 ASKING_AS = {'User-Agent': 'the page under test'}
