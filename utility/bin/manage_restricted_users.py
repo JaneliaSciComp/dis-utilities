@@ -1,19 +1,28 @@
 """ manage_restricted_users.py
-    Manage who may sign in to the restricted DIS pages.
+    Manage the passwords that let people sign in to the restricted DIS pages.
 
-    This is the INTERIM sign-in, in place until the site authenticates against
-    orcid.org. A person signs in with their ORCID iD and a password assigned
-    here. The iD is the point: the session it establishes holds a real ORCID
-    iD, which is exactly what the orcid.org callback will set later, so
-    everything built on top of it - the avatar, /profile, authorizations -
-    is already working against real orcid documents and survives the switch
-    untouched. Only the password half is thrown away.
+    This is the password door: a person signs in with their ORCID iD and a
+    password assigned here. It was the only door until the site could sign in
+    through orcid.org, and it is kept beside that one. The iD is the point:
+    either door leaves a session holding a real ORCID iD, so everything built
+    on top of it - the avatar, /profile, authorizations - works against real
+    orcid documents whichever was used.
+
+    Where sign-in through orcid.org is on, nobody needs a password and nobody
+    needs adding here: anyone on the roster who passes the access rule below
+    can sign in. A password is then one more way in, and removing one takes
+    nothing away that the roster still allows.
 
     Credentials live in the `user_auth` collection, keyed by ORCID iD, and are
     deliberately NOT on the orcid document itself: /orcid/<oid>, /orcid/active,
     /orcid/works/<oid> and /orcidapi/<oid> all project with {'_id': 0}, which
     excludes the id and nothing else, so any field added to an orcid document
     is published as JSON by endpoints that are unauthenticated today.
+
+    The application keeps its record of sign-ins on the same documents
+    (last_login, last_seen, the cached photograph), and a sign-in through
+    orcid.org creates one for somebody who has none. So a document here does
+    not always carry a password: one without is a record, not a credential.
 
     Passwords are hashed with scrypt in werkzeug's format (the application
     verifies them with werkzeug); the hash is produced here with the standard
@@ -28,11 +37,12 @@
     so a person who leaves is refused at their next sign-in with no action
     here, and access cannot be granted to somebody the roster does not know.
 
-    When orcid.org sign-in lands: drop this collection, delete this program,
-    and remove the password branch from the application.
+    When the password form is retired: remove the `password` fields, delete
+    this program, and remove the password branch from the application. Do NOT
+    drop the collection - the sign-in records are still read from it.
 """
 
-__version__ = '2.0.0'
+__version__ = '2.1.0'
 
 import argparse
 from getpass import getpass
@@ -213,11 +223,14 @@ def list_users():
     except Exception as err:
         terminate_program(err)
     if not rows:
-        print(f"No credentials in {COLLECTION}. Nobody can sign in; the restricted "
-              "pages will send everyone to the sign-in form and refuse them.")
+        print(f"No records in {COLLECTION}: nobody holds a password and nobody has signed "
+              "in. Unless sign-in through orcid.org is on, the restricted pages refuse "
+              "everyone.")
         return
-    print(f"{len(rows)} credential(s):\n")
-    print(f"  {'ORCID iD':22} {'name':26} {'added':12} {'last sign-in':20} {'active'}")
+    held = sum(1 for row in rows if row.get('password'))
+    print(f"{len(rows)} sign-in record(s), {held} with a password:\n")
+    print(f"  {'ORCID iD':22} {'name':26} {'password':9} {'added':12} {'last sign-in':20} "
+          f"{'active'}")
     for row in rows:
         person = DB['dis'].orcid.find_one({"orcid": row['orcid']})
         if person:
@@ -228,8 +241,11 @@ def list_users():
         else:
             name = "*** not in orcid collection ***"
         last = row.get('last_login')
-        print(f"  {row['orcid']:22} {name:26} {str(row.get('created', ''))[:10]:12} "
+        print(f"  {row['orcid']:22} {name:26} {('yes' if row.get('password') else 'no'):9} "
+              f"{str(row.get('created', ''))[:10]:12} "
               f"{(str(last)[:19] if last else 'never'):20} {describe_activity(row.get('last_seen'))}")
+    print("\nA record with no password was made by a sign-in through orcid.org. It is")
+    print("not a credential: nothing in it can be used on the password form.")
     print("\nActivity is when the person last loaded a page, recorded at most once a")
     print("minute. A signed cookie leaves no server-side record, so this is the")
     print("closest thing to a session list - somebody idle for an hour may still")
@@ -253,26 +269,32 @@ def add_user():
         existing = DB['dis'][COLLECTION].find_one({"orcid": orcid})
     except Exception as err:
         terminate_program(err)
-    if existing and not ARG.FORCE:
+    # A record is not always a credential: a sign-in through orcid.org leaves
+    # one with no password, and giving that person a password is an addition,
+    # not a change that needs --force.
+    has_password = bool(existing and existing.get('password'))
+    if has_password and not ARG.FORCE:
         terminate_program(f"{orcid} already has a password. Use --force to change it.")
     name = display_name(person)
     print(f"\n  {orcid}  {name}")
-    if existing:
+    if has_password:
         print("  (changing an existing password)")
+    elif existing:
+        print("  (has a sign-in record but no password; adding one)")
     password = ask_password(name)
     now = datetime.now()
     record = {"orcid": orcid, "password": generate_password_hash(password), "updated": now}
     if not existing:
         record['created'] = now
     if not ARG.WRITE:
-        print(f"\n  Would {'update' if existing else 'add'} {orcid} ({name}) "
-              f"in {COLLECTION}. Use --write to commit.")
+        print(f"\n  Would {'update' if has_password else 'add'} a password for {orcid} "
+              f"({name}) in {COLLECTION}. Use --write to commit.")
         return
     try:
         DB['dis'][COLLECTION].update_one({"orcid": orcid}, {"$set": record}, upsert=True)
     except Exception as err:
         terminate_program(err)
-    print(f"\n  {'Updated' if existing else 'Added'} {orcid} ({name}).")
+    print(f"\n  {'Updated' if has_password else 'Added'} a password for {orcid} ({name}).")
     print("  Effective immediately - no deployment restart is needed.")
 
 
@@ -300,8 +322,10 @@ def remove_user():
     except Exception as err:
         terminate_program(err)
     print(f"  Removed {orcid} ({name}).")
-    print("  Any session they already hold stays valid until it is cleared - rotate")
+    print("  Any session they already hold stays valid until it lapses - rotate")
     print("  DIS_SESSION_SECRET if you need them out immediately.")
+    print("  Where sign-in through orcid.org is on they can still sign in that way:")
+    print("  only the roster (the alumni flag, or the iD on their record) stops that.")
 
 
 def audit():
@@ -325,9 +349,9 @@ def audit():
         if not allowed:
             stale.append((row['orcid'], why))
     if not stale:
-        print(f"All {len(rows)} credential(s) still qualify.")
+        print(f"All {len(rows)} sign-in record(s) still qualify.")
         return
-    print(f"{len(stale)} of {len(rows)} credential(s) no longer qualify:\n")
+    print(f"{len(stale)} of {len(rows)} sign-in record(s) no longer qualify:\n")
     for orcid, why in stale:
         print(f"  {orcid}  {why}")
     print("\nThese people are already refused at sign-in - the application applies the")
@@ -355,17 +379,18 @@ def processing():
 
 if __name__ == '__main__':
     PARSER = argparse.ArgumentParser(
-        description="Manage interim sign-in credentials for the restricted DIS pages",
-        epilog="Credentials are keyed by ORCID iD and stored in the user_auth collection. "
-               "This is temporary, pending orcid.org sign-in.")
+        description="Manage sign-in passwords for the restricted DIS pages",
+        epilog="Passwords are keyed by ORCID iD and stored in the user_auth collection, "
+               "beside the application's record of sign-ins. Where sign-in through "
+               "orcid.org is on, nobody needs one.")
     PARSER.add_argument('--orcid', dest='ORCID', action='store',
-                        help='ORCID iD to add (prompted for if omitted)')
+                        help='ORCID iD to give a password (prompted for if omitted)')
     PARSER.add_argument('--remove', dest='REMOVE', action='store',
-                        help='Remove this ORCID iD\'s credential')
+                        help='Remove this ORCID iD\'s record, and its password with it')
     PARSER.add_argument('--list', dest='LIST', action='store_true', default=False,
-                        help='List who may sign in')
+                        help='List the sign-in records and who holds a password')
     PARSER.add_argument('--audit', dest='AUDIT', action='store_true', default=False,
-                        help='Report credentials whose person no longer qualifies')
+                        help='Report records whose person no longer qualifies')
     PARSER.add_argument('--force', dest='FORCE', action='store_true', default=False,
                         help='Allow changing an existing password')
     PARSER.add_argument('--manifold', dest='MANIFOLD', action='store',

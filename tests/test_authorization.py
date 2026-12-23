@@ -63,7 +63,7 @@ def test_a_record_without_an_orcid_id_cannot_be_authorized():
     '''
     ok, why = may_be_authorized({'family': ['Nobody']})
     assert ok is False
-    assert why == 'no ORCID iD'
+    assert why == 'no ORCiD'
 
 
 def test_an_alumnus_cannot_be_authorized():
@@ -524,7 +524,7 @@ def test_an_added_orcid_is_validated_and_unique():
     block = _person_field()
     assert 'ORCID_RE.match(oid)' in block
     assert 'find_one({"orcid": oid})' in block
-    assert 'already on another roster record' in block
+    assert 'already on another author record' in block
 
 
 def test_the_orcid_pattern_is_derived_in_this_function():

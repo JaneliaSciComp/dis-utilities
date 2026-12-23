@@ -155,6 +155,35 @@ def test_history_cells_are_not_pre_escaped():
         "cells reach render_table raw; only the actor link is safe()-wrapped"
 
 
+def test_the_history_names_an_identifier_as_the_pages_do():
+    ''' The action is stored as "orcid_added". A reader is shown "ORCiD added":
+        every page writes an identifier that way, and the lower case is only how
+        the action happens to be stored. The stored name must not change with
+        it - events already recorded carry it.
+    '''
+    assert SOURCE.count('def audit_action_label(') == 1
+    events = [{'timestamp': '2026-12-22T10:00:00.123', 'action': 'orcid_added',
+               'actor': '0000-0001-8374-6008', 'notes': '0000-0002-1825-0097'},
+              {'timestamp': '2026-12-21T09:00:00.456', 'action': 'authorization_set',
+               'actor': '', 'notes': 'none -> admin'},
+              {'timestamp': '2026-12-20T08:00:00.789', 'actor': 'x'}]
+    ns = {'AUDIT_PERSON': 'orcid', 'escape': str, 'safe': lambda cell: cell,
+          'access_events': lambda key, kind: events,
+          'render_table': lambda header, rows, **_k: repr([header] + rows)}
+    for name in ('audit_action_label', 'history_html'):
+        node = next(n for n in ast.parse(SOURCE).body
+                    if isinstance(n, ast.FunctionDef) and n.name == name)
+        exec(ast.get_source_segment(SOURCE, node), ns)    # pylint: disable=W0122
+    label = ns['audit_action_label']
+    assert label('orcid_added') == 'ORCiD added'
+    assert label('authorization_set') == 'authorization set'
+    assert label(None) == '' and label('') == ''
+    shown = ns['history_html']('abc')
+    assert "'ORCiD added'" in shown and 'orcid added' not in shown
+    assert "'authorization set'" in shown
+    assert "AUDIT_PERSON, 'orcid_added'" in SOURCE, "the stored action name stays as it was"
+
+
 def test_a_term_list_reads_as_prose_not_a_python_repr():
     ''' sorted(['author','orcid']) renders as "['author', 'orcid']" - brackets,
         quotes and all - which is a repr leaking into a UI table.

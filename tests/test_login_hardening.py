@@ -283,7 +283,9 @@ def test_signing_out_is_a_post():
     assert "@app.route('/logout', methods=['GET', 'POST'])" in SOURCE
     body = _body('logout')
     assert "if request.method != 'POST':\n        return redirect(url_for('profile'))" in body
-    assert body.index("!= 'POST'") < body.index('session.pop(')
+    # clear(), not a pop of the iD: everything the sign-in held goes with it.
+    assert body.index("!= 'POST'") < body.index('session.clear()')
+    assert 'session.pop(' not in body
     # The profile page's control is a form; no page links to /logout.
     assert "<form method='post' action='{escape(url_for('logout'))}'" in SOURCE
     assert "href='{escape(url_for('logout'))}'" not in SOURCE
@@ -296,5 +298,5 @@ def test_signing_out_forgets_a_remembered_github_token():
     # that sign-in ends, with the attributes it was set with, or the browser keeps it.
     body = _body('logout')
     assert 'resp.delete_cookie(CFF_KEPT_COOKIE, **CFF_KEPT_HOW)' in body
-    assert body.index('session.pop(') < body.index('delete_cookie(') < body.index('return resp')
+    assert body.index('session.clear()') < body.index('delete_cookie(') < body.index('return resp')
     assert "CFF_KEPT_HOW = {'path': '/', 'httponly': True, 'samesite': 'Lax'," in SOURCE

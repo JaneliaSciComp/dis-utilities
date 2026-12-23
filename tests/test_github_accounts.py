@@ -1141,7 +1141,9 @@ def test_the_other_logos_read_as_they_did():
     row = page['person_platform_logos']({'employeeId': 'J1', 'userIdO365': 'JDoe@example.org',
                                          'orcid': '0000-0000-0000-0001'})
     tips = [html.unescape(tip) for tip in re.findall(r"title='([^']*)'", row)]
-    assert tips == ['ORCID: iD', 'figshare: account · 3 deposits', 'Zenodo: 1 deposit']
+    # ORCID is the organization and an ORCiD is what it issues, so the tip says
+    # that the person holds one there, as "figshare: account" does for figshare.
+    assert tips == ['ORCID: ORCiD', 'figshare: account · 3 deposits', 'Zenodo: 1 deposit']
     assert "href='https://orcid.org/0000-0000-0000-0001'" in row
     assert "href='https://janelia.figshare.com/authors/_/77'" in row
 
