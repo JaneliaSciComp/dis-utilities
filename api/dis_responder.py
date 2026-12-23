@@ -79,7 +79,7 @@ from dis_state import CVTERM, PROJECT
 # on the image. feat -> minor, everything else -> patch, in the same commit as
 # the change. Forgetting is survivable: ocbuild warns that the tag already
 # exists in the ImageStream rather than silently overwriting it.
-__version__ = "120.161.0"
+__version__ = "120.162.0"
 # Database
 DB = {}
 INSENSITIVE = Collation(locale='en', strength=CollationStrength.PRIMARY)
@@ -3629,12 +3629,12 @@ def get_org_authorship(year, leads, shared):
         payload['jrc_publishing_date'] = {"$regex": "^"+ year}
     rows = DB['dis'].dois.find(payload)
     for row in rows:
-        if DL.is_journal(row) and not DL.is_version(row):
+        if DL.is_journal(row) and not is_version(row):
             finds['janelia'].append(row['jrc_publishing_date'])
     payload['jrc_tag.name'] = {"$in": shared}
     rows = DB['dis'].dois.find(payload)
     for row in rows:
-        if DL.is_journal(row) and not DL.is_version(row):
+        if DL.is_journal(row) and not is_version(row):
             finds['org'].append(row['jrc_publishing_date'])
     return finds
 
@@ -6048,7 +6048,7 @@ def standard_ack_table(rows, ack, is_regex=False, show_count=True, match_key=Non
     for row in rows:
         if 'jrc_is_oa' in row and row['jrc_is_oa']:
             oacnt += 1
-        version = DL.is_version(row)
+        version = is_version(row)
         # external_dois documents only store the flattened jrc_publishing_date, not
         # the raw Crossref/DataCite record DL.get_publishing_date() expects, so use
         # the precomputed field directly (present on both internal and external rows).
@@ -6339,7 +6339,7 @@ def standard_doi_table(rows, prefix=None, count_card=False, show_count=True,  # 
     for row in rows:
         if 'jrc_is_oa' in row and row['jrc_is_oa']:
             oacnt += 1
-        version = DL.is_version(row)
+        version = is_version(row)
         row['published'] = DL.get_publishing_date(row)
         row['link'] = doi_link(row['doi'])
         row['journal'] = DL.get_journal(row, full=False, name_only=True)
@@ -15278,7 +15278,7 @@ def dois_provider_with_janelia(prov):
     sheet = []
     sheet.append("Published\tDOI\tPublisher\tJournal\tTitle\tStatus")
     for row in rows:
-        version = DL.is_version(row)
+        version = is_version(row)
         row_classes.append('ver' if version else '')
         if version:
             vercnt += 1
@@ -18431,7 +18431,7 @@ def citation_list(source='datacite'):
         n = row['jrc_citation_count']
         total += n
         cnt += 1
-        is_ver = DL.is_version(row)
+        is_ver = is_version(row)
         if is_ver:
             total_ver += n
             cnt_ver += 1
@@ -18559,13 +18559,13 @@ def citation_metrics(source='datacite'):
     try:
         rows = list(coll.aggregate(payload))
         # Per-DOI records drive the unique total, median, freshness, version
-        # exclusion, and per-year breakdown (doi/relation are for DL.is_version).
+        # exclusion, and per-year breakdown (doi/relation/relatedIdentifiers are for is_version).
         # This is every DOI that has been LOOKED AT, cited or not - sync_citations
         # records a zero rather than leaving the fields off, so "has citation fields"
         # means checked, not cited. The two are separated below.
         checked_rows = list(coll.find({"jrc_citation_sources": {"$exists": True},
                                        "jrc_obtained_from": obtained},
-                                      {"doi": 1, "relation": 1,
+                                      {"doi": 1, "relation": 1, "relatedIdentifiers": 1,
                                        "jrc_citation_count": 1, "jrc_citation_sources": 1,
                                        "jrc_citation_updated": 1, "jrc_publishing_date": 1,
                                        "jrc_preprint": 1,
@@ -18597,7 +18597,7 @@ def citation_metrics(source='datacite'):
     # exactly as /source_metrics and /mymetrics do it. Without this the Crossref
     # h-index here (381) and the Crossref column on /source_metrics (365) would
     # describe the same corpus and disagree.
-    nonver = [row for row in cited_rows if not DL.is_version(row)]
+    nonver = [row for row in cited_rows if not is_version(row)]
     nonver_counts = sorted((cnt for _, cnt in merge_preprint_pairs(nonver)),
                            reverse=True)
     nonver_counts = [c for c in nonver_counts if c > 0]
@@ -19144,7 +19144,7 @@ def author_metrics(rows):
     # reads as five outputs. Peer-review documents are dropped entirely: eLife
     # deposits them as separate DOIs crediting the same people, and they are not
     # anybody's research output.
-    live = [r for r in rows if not DL.is_version(r) and r.get('type') != 'peer-review']
+    live = [r for r in rows if not is_version(r) and r.get('type') != 'peer-review']
     scholarly = [r for r in live if DL.is_journal(r) or DL.is_preprint(r)]
     other = [r for r in live if not (DL.is_journal(r) or DL.is_preprint(r))]
     # One work per publication, not one per DOI record - see merge_preprint_pairs.
@@ -19292,21 +19292,21 @@ def source_metrics(year='All'):  # pylint: disable=too-many-locals
             cmatch = {"jrc_obtained_from": obtained,
                       "jrc_citation_sources": {"$exists": True}}
             cmatch.update(ymatch)
-            rows = list(coll.find(cmatch, {"doi": 1, "relation": 1,
+            rows = list(coll.find(cmatch, {"doi": 1, "relation": 1, "relatedIdentifiers": 1,
                                            "jrc_citation_count": 1,
                                            "jrc_openalex_impact": 1,
                                            "jrc_preprint": 1,
                                            "jrc_publishing_date": 1}))
             counts = [r.get('jrc_citation_count', 0) or 0 for r in rows]
             # Indices use non-versioned works only (a .v1/.v2 series is one work);
-            # DL.is_version needs doi + relation, both projected above. A preprint
+            # is_version needs doi + relation + relatedIdentifiers, all projected above. A preprint
             # and the article it became are then merged into one work by
             # merge_preprint_pairs - corpus-wide that is 868 pairs, and leaving
             # them split overstates the institutional h by 16 and i10 by 623.
             # Keep each work's publishing year alongside its count for h5.
             nonver_works = []
             for row, cnt in merge_preprint_pairs([r for r in rows
-                                                  if not DL.is_version(r)]):
+                                                  if not is_version(r)]):
                 yname = (row.get('jrc_publishing_date') or '')[:4]
                 nonver_works.append((cnt, int(yname) if yname.isdigit() else None))
             nonver = [c for c, _ in nonver_works]
@@ -19770,7 +19770,7 @@ def figshare_metrics(year='All'):  # pylint: disable=too-many-locals,too-many-br
     match = {"jrc_obtained_from": "DataCite", "publisher": {"$in": FIGSHARE_PUBLISHERS}}
     if year != 'All':
         match["jrc_publishing_date"] = {"$regex": "^" + year}
-    proj = {"doi": 1, "titles": 1, "publisher": 1, "relation": 1,
+    proj = {"doi": 1, "titles": 1, "publisher": 1, "relation": 1, "relatedIdentifiers": 1,
             "jrc_publishing_date": 1, "jrc_figshare_counts": 1,
             "jrc_citation_count": 1, "jrc_citation_sources": 1, "types": 1}
     try:
@@ -19789,7 +19789,7 @@ def figshare_metrics(year='All'):  # pylint: disable=too-many-locals,too-many-br
         by_pub[row.get('publisher', 'Unknown')] += 1
         rtype = (row.get('types') or {}).get('resourceTypeGeneral') or 'Unknown'
         by_type[rtype] += 1
-        if not DL.is_version(row):
+        if not is_version(row):
             nonver += 1
         fcounts = row.get('jrc_figshare_counts') or {}
         views = fcounts.get('views', 0)
@@ -20264,6 +20264,35 @@ def zenodo_match(year='All'):
     if year != 'All':
         match["jrc_publishing_date"] = {"$regex": "^" + year}
     return match
+
+
+def is_zenodo_version(row):
+    ''' Check whether a record is a Zenodo version DOI. Zenodo mints a concept
+        DOI for a deposit plus a DOI for each version; only the version records
+        carry a DataCite relatedIdentifier with relationType "IsVersionOf" (the
+        target is the concept DOI). The concept DOI is the deposit's stable
+        identifier and is not treated as a version.
+        Keyword arguments:
+          row: DOI record (needs doi and, optionally, relatedIdentifiers)
+        Returns:
+          True for a Zenodo version DOI, False otherwise
+    '''
+    if not re.search(r'/zenodo\.\d+$', row.get('doi') or '', re.IGNORECASE):
+        return False
+    return any(rel.get('relatedIdentifierType') == 'DOI'
+               and rel.get('relationType') == 'IsVersionOf'
+               for rel in row.get('relatedIdentifiers') or [])
+
+
+def is_version(row):
+    ''' Check whether a DOI is a version: doi_common's rules (eLife, protocols.io,
+        figshare, Crossref is-version-of) plus Zenodo version DOIs.
+        Keyword arguments:
+          row: DOI record
+        Returns:
+          True if the DOI is a version, False otherwise
+    '''
+    return DL.is_version(row) or is_zenodo_version(row)
 
 
 def zenodo_concept_doi(row):
@@ -21984,7 +22013,7 @@ def show_organization(org_in, year=None, show="full"):
     dcnt = org_journal_cnt = 0
     content = ""
     for row in rows:
-        version = DL.is_version(row)
+        version = is_version(row)
         if DL.is_journal(row) and not version:
             org_journal_cnt += 1
         dcnt += 1
@@ -22075,12 +22104,12 @@ def org_summary(org='Shared Resources',year='All', which=None):
     try:
         rows = DB['dis'].dois.find(payload)
         for row in rows:
-            if DL.is_journal(row) and not DL.is_version(row):
+            if DL.is_journal(row) and not is_version(row):
                 finds['first'].append(row)
         payload['jrc_tag.name'] = {"$in": shared}
         rows = DB['dis'].dois.find(payload)
         for row in rows:
-            if DL.is_journal(row) and not DL.is_version(row):
+            if DL.is_journal(row) and not is_version(row):
                 finds['firstsr'].append(row)
     except Exception as err:
         return render_error("Could not get first authors " + "from dois collection", err)
@@ -22091,12 +22120,12 @@ def org_summary(org='Shared Resources',year='All', which=None):
     try:
         rows = DB['dis'].dois.find(payload)
         for row in rows:
-            if DL.is_journal(row) and not DL.is_version(row):
+            if DL.is_journal(row) and not is_version(row):
                 finds['last'].append(row)
         payload['jrc_tag.name'] = {"$in": shared}
         rows = DB['dis'].dois.find(payload)
         for row in rows:
-            if DL.is_journal(row) and not DL.is_version(row):
+            if DL.is_journal(row) and not is_version(row):
                 finds['lastsr'].append(row)
     except Exception as err:
         return render_error("Could not get last authors " + "from dois collection", err)
@@ -22337,7 +22366,7 @@ def preprint_with_pub(year=None):
                 prow = DL.get_doi_record(pdoi, coll=coll)
                 if not prow:
                     continue
-                if not DL.is_version(prow):
+                if not is_version(prow):
                     prep = pdoi
                     break
             if not prep:
@@ -28852,7 +28881,7 @@ def bib_select(rows, values):
     # preprints here and so belong with them.
     picked = [row for row in rows
               if (values['works'] == 'all' or journal_or_preprint(row) or DL.is_preprint(row))
-              and not (values['noversions'] and DL.is_version(row))]
+              and not (values['noversions'] and is_version(row))]
     # A work with no date on file goes last
     picked.sort(key=lambda row: str(row.get('jrc_publishing_date') or ''), reverse=True)
     return picked
@@ -32254,7 +32283,7 @@ def preprint_date_errors():
                 prow = DL.get_doi_record(pdoi, coll=coll)
                 if not prow:
                     continue
-                if not DL.is_version(prow):
+                if not is_version(prow):
                     prep = pdoi
                     break
             if not prep:
