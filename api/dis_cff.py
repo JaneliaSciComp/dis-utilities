@@ -644,11 +644,11 @@ def content_warnings(cff_text):
         for path, val in _orcids(data):
             found = ORCID_URL.match(val)
             if found and not orcid_checksum_ok(found.group(1)):
-                out.append(f"{_where(path)}: the ORCID iD {found.group(1)} fails its check "
+                out.append(f"{_where(path)}: the ORCiD {found.group(1)} fails its check "
                            "digit, which usually means a typo")
             elif not found and re.search(r"orcid\.org/\d{4}-\d{4}-\d{4}-\d{3}[\dX]", val):
                 out.append(f"{_where(path)}: '{val}' is not a plain ORCID URL "
-                           "(https://orcid.org/ followed by the iD and nothing else)")
+                           "(https://orcid.org/ followed by the ORCiD and nothing else)")
     except RecursionError:
         pass    # problems() reports a file this deep
     return out
@@ -1255,7 +1255,7 @@ def _people(gh, listed, roster=None, affiliation=None, include_emails=False):
             continue
         orcid = orcid_from_accounts(gh.get(f"/users/{user['login']}/social_accounts",
                                            optional=True))
-        notes = ["ORCID from GitHub profile"] if orcid else []
+        notes = ["ORCiD from GitHub profile"] if orcid else []
         roster_aff = None
         found = None
         if roster and display:
@@ -1267,9 +1267,9 @@ def _people(gh, listed, roster=None, affiliation=None, include_emails=False):
             failures += 1 if found.get("failed") else 0
             if found.get("orcid") and orcid:
                 if orcid_id(found["orcid"]) == orcid_id(orcid):
-                    notes.append("ORCID confirmed by DIS")
+                    notes.append("ORCiD confirmed by DIS")
                 else:
-                    notes.append(f"ORCID differs: GitHub {orcid_id(orcid)}, "
+                    notes.append(f"ORCiD differs: GitHub {orcid_id(orcid)}, "
                                  f"DIS {orcid_id(found['orcid'])}")
             elif found.get("note"):
                 notes.append(found["note"])
@@ -1365,7 +1365,7 @@ def gather(repo_text, roster=None, token=None, version=None, released=None,
                             "so each appears once.")
         if cited and len(cinfo["record"]["authors"]) > ROSTER_LOOKUP_LIMIT:
             warnings.append(f"The cited paper has {len(cinfo['record']['authors']):,} authors; "
-                            f"DIS ORCID look-ups were limited to the first {ROSTER_LOOKUP_LIMIT}.")
+                            f"DIS ORCiD look-ups were limited to the first {ROSTER_LOOKUP_LIMIT}.")
         # The gathered data travels through a form field, which the web server
         # caps (about 500 KB, counted after URL-encoding, which roughly triples
         # JSON); a consortium paper could exceed it on its own.
@@ -1389,8 +1389,8 @@ def gather(repo_text, roster=None, token=None, version=None, released=None,
     people, bots, failures = _people(gh, listed[:max_contributors], roster, affiliation,
                                      include_emails)
     if failures:
-        warnings.append(f"The DIS roster could not be consulted for {failures} "
-                        "contributor(s); their ORCID and affiliation come from GitHub only.")
+        warnings.append(f"DIS could not be consulted for {failures} "
+                        "contributor(s); their ORCiD and affiliation come from GitHub only.")
     spdx = (repo.get("license") or {}).get("spdx_id") or ""
     known = license_ids().get(spdx.lower(), "")
     if spdx and spdx.upper() not in NON_SPDX and not known:
@@ -1467,7 +1467,7 @@ def parse_extra_authors(text):
             raise CffError(f"'{name}' is an AI tool, and AI tools are not listed as authors; "
                            "credit it in the acknowledgements instead")
         if raw_orcid and not orcid_url(raw_orcid):
-            raise CffError(f"'{raw_orcid}' is not an ORCID iD (0000-0000-0000-0000)")
+            raise CffError(f"'{raw_orcid}' is not an ORCiD (0000-0000-0000-0000)")
         given, family = split_name(name)
         if given and family:
             author = {"family-names": family, "given-names": given}
@@ -1539,9 +1539,9 @@ def build(state, choice=None):  # pylint: disable=too-many-locals,too-many-branc
         if raw is not None:
             new = orcid_url(raw) if raw.strip() else None
             if raw.strip() and not new:
-                raise CffError(f"'{raw.strip()}' is not an ORCID iD (0000-0000-0000-0000)")
+                raise CffError(f"'{raw.strip()}' is not an ORCiD (0000-0000-0000-0000)")
             if (new or "") != (orcid or ""):
-                notes.append("ORCID edited by you")
+                notes.append("ORCiD edited by you")
             orcid = new
         if display != clean_name(original):
             notes.append("name edited by you")
@@ -1940,9 +1940,10 @@ def roster_lookup_factory(find_by_family):
         # Only employees are Janelia's by affiliation; contingent workers and
         # anyone else on the roster keep whatever GitHub says.
         employee = matches[0].get("workerType") == "Employee"
-        note = "ORCID from DIS" if orcid else "in DIS, no ORCID on record"
+        note = "ORCiD from DIS" if orcid else "in DIS, no ORCiD on record"
         if not employee:
-            note += f"; {matches[0].get('workerType') or 'no worker type'}, so no roster affiliation"
+            note += f"; {matches[0].get('workerType') or 'no worker type'}, " \
+                    "so no affiliation from DIS"
         return {"orcid": f"https://orcid.org/{orcid}" if orcid else None,
                 "affiliation": JANELIA_AFFILIATION if employee else None, "alumni": alumni,
                 "note": note}

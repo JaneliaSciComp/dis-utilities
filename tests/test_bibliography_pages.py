@@ -534,7 +534,7 @@ def test_an_employee_id_is_never_on_the_page(site):
 def test_no_author_record_is_said_and_nothing_is_listed(site):
     site.roster = []
     page = site.show()
-    assert 'We have no author record for the ORCID iD you are signed in with' in page
+    assert 'We have no author record for the ORCiD you are signed in with' in page
     assert LIBRARY in page and "class='callout callout-warning'" in page
     assert 'bib_list' not in page and not site.lookups
     # The form is still there, with what was chosen
@@ -552,7 +552,7 @@ def test_an_orcid_two_people_share_lists_nobodys_works(site):
     site.roster.append({'orcid': ME, 'given': ['Bo'], 'family': ['Reyes'],
                         'employeeId': 'E22222'})
     page = site.show()
-    assert 'Our records put more than one person on your ORCID iD' in page
+    assert 'Our records put more than one person on your ORCiD' in page
     assert "class='callout callout-error'" in page
     assert 'bib_list' not in page and not site.lookups
     assert 'Reyes' not in page and 'E22222' not in page

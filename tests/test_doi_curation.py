@@ -79,7 +79,7 @@ def _ns(dois=None, processing=None, explode=False):
           'render_warning': lambda msg, severity='error': f"[{severity}] {msg}"}
     ns['DERIVED_DEFAULT_TAGS'] = ('AI Initiative', 'Janelia Experimental Technology (jET)',
                                   'Scientific Computing Software')
-    ns['AUTHOR_MATCHES'] = {'asserted': 'Janelia affiliation', 'ORCID': 'ORCID match',
+    ns['AUTHOR_MATCHES'] = {'asserted': 'Janelia affiliation', 'ORCID': 'ORCiD match',
                             'name': 'Name match'}
     ns['IRIS_CURATOR'] = 'IRIS'
     ns['COST_CENTER_TYPE'] = 'cost_center'
@@ -699,7 +699,8 @@ def test_eligibility_needs_evidence_and_an_employee_id():
     by = {r['who']: r for r in rows}
     assert unlisted == 1, 'Someone Else has no evidence and is not credited'
     assert by['Albert Cardona']['eligible'] and by['Albert Cardona']['evidence'] == 'Janelia affiliation'
-    assert not by['Pat Noid']['eligible'] and 'No employee ID' in by['Pat Noid']['why']
+    assert not by['Pat Noid']['eligible']
+    assert by['Pat Noid']['why'] == 'DIS has no employee ID for this person'
     assert by['Pat Noid']['link'] == 'noidp@hhmi.org'
     assert by['Davi Bock']['eligible'] and by['Davi Bock']['alumni']
     # A credit with no remaining evidence is listed, and removable, because

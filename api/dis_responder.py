@@ -79,7 +79,7 @@ from dis_state import CVTERM, PROJECT
 # on the image. feat -> minor, everything else -> patch, in the same commit as
 # the change. Forgetting is survivable: ocbuild warns that the tag already
 # exists in the ImageStream rather than silently overwriting it.
-__version__ = "120.160.0"
+__version__ = "120.161.0"
 # Database
 DB = {}
 INSENSITIVE = Collation(locale='en', strength=CollationStrength.PRIMARY)
@@ -528,17 +528,23 @@ def handle_invalid_usage(error):
 #                           python3 -c "import secrets; print(secrets.token_hex(32))"
 #                       Rotating it signs everybody out, which is the revoke.
 #
-# Who may sign in is NOT configuration - it is the user_auth collection plus the
-# orcid collection, managed with utility/bin/manage_restricted_users.py. See
+# Who may sign in is NOT configuration - it is the orcid collection: the roster
+# record that carries the iD, and the access rule in may_sign_in(). How a person
+# proves the iD is theirs is one of two things: orcid.org, when the ORCID_*
+# settings further down are in place, or a password in the user_auth collection,
+# issued with utility/bin/manage_restricted_users.py. See
 # utility/bin/RESTRICTED_PAGES.md.
 RESTRICTED_SESSION_KEY = 'orcid'
-# The interim sign-in is by ORCID iD and a password assigned with
-# utility/bin/manage_restricted_users.py. The iD is the point: the session holds
-# a real ORCID iD, which is exactly what the orcid.org callback will set, so
-# current_user() and everything above it already works against real orcid
-# documents and survives the switch. Only the password check is thrown away.
+# When the sign-in was made, in epoch seconds, kept beside the iD. A session
+# without one counts as lapsed (see _session_lapsed).
+SESSION_STARTED_KEY = 'signed_in_at'
+# Whichever way the iD was proven, the session holds a real ORCID iD and nothing
+# else about the person, so current_user() and everything above it works against
+# real orcid documents and does not care which door was used.
 #
-# Credentials live in the user_auth collection, NOT on the orcid document:
+# user_auth holds the password of anyone issued one, and what the application
+# records about a sign-in through either door: last_login, last_seen and the
+# cached photograph. It is NOT on the orcid document:
 # /orcid/<oid>, /orcid/active, /orcid/works/<oid> and /orcidapi/<oid> project
 # with {'_id': 0}, which excludes the id and nothing else, so anything added to
 # an orcid document is published by endpoints that are open today.
@@ -580,6 +586,31 @@ app.config['SESSION_COOKIE_SECURE'] = not ALLOW_HTTP_SESSION
 # is a signed cookie with no server-side store, so a per-pod value would log
 # people out as the Service moved them between pods.
 app.secret_key = os.environ.get('DIS_SESSION_SECRET') or ''
+
+
+def _session_hours(raw):
+    ''' Read DIS_SESSION_HOURS: how long a sign-in lasts
+        Twelve hours when unset, and when the value is not a positive number:
+        a typo must not turn into a session that never ends, which is the gap
+        this setting closes.
+        Keyword arguments:
+          raw: the environment variable's value, or None
+        Returns:
+          Hours, as a positive float
+    '''
+    try:
+        hours = float((raw or '').strip() or 12)
+    except ValueError:
+        return 12.0
+    return hours if 0 < hours < float('inf') else 12.0
+
+
+# A session is a signed cookie with no server-side store, so the server cannot
+# end one; it can only refuse one that is too old. Without a limit, a cookie
+# copied off a machine worked for as long as its owner stayed on the roster.
+# Counted from the sign-in, not from the last request: an idle limit would mean
+# re-signing the cookie on every request, and a copy that is in use never idles.
+SESSION_HOURS = _session_hours(os.environ.get('DIS_SESSION_HOURS'))
 # One reference hash for an unknown iD, made once at start-up. login() used to
 # call generate_password_hash for every unknown iD, which is a second scrypt
 # round: an unknown iD took twice as long to reject as a wrong password - the
@@ -600,27 +631,56 @@ LOGIN_ATTEMPT_WINDOW = 15 * 60
 LOGIN_ATTEMPTS_PER_ADDRESS = 30
 LOGIN_ATTEMPTS_PER_ID = 10
 # Sign in through orcid.org (/login/orcid), beside the interim password form.
-# OAuth 2.0 authorization code flow with the /authenticate scope: the person
-# proves they own an iD to ORCID, ORCID hands the iD back in the token response,
-# and the roster decides whether that iD may sign in. The redirect is the
-# person's own browser going to ORCID and coming back, so dis.int does not have
-# to be reachable from the internet; the one server-to-server call is the token
+# OAuth 2.0 authorization code flow with the openid scope: the person proves
+# they own an iD to ORCID, ORCID hands the iD back in the token response, and
+# the roster decides whether that iD may sign in. The redirect is the person's
+# own browser going to ORCID and coming back, so dis.int does not have to be
+# reachable from the internet; the one server-to-server call is the token
 # exchange, which needs this pod to reach orcid.org over HTTPS.
 #
 #   ORCID_CLIENT_ID, ORCID_CLIENT_SECRET   from orcid.org/developer-tools (the
 #                                          sandbox has its own, separate pair)
-#   DIS_ORCID_ENV                          'sandbox' (the default) or 'production'.
-#                                          Production has to be named on purpose.
+#   DIS_ORCID_ENV                          'sandbox' or 'production'. There is no
+#                                          default: a server that does not say
+#                                          which registry it trusts offers no
+#                                          ORCID sign-in at all.
 #   DIS_ORCID_REDIRECT_URI                 optional; must equal the URI registered
 #                                          with ORCID. Otherwise built from the
 #                                          request, which is right behind ProxyFix.
 #
-# A SANDBOX iD is not a production iD: a sandbox account will never be on the
-# roster, so the sandbox proves the flow and the roster check refuses the iD.
+# DIS itself runs against 'production' everywhere, a developer's machine
+# included: run_local.sh serves a checkout over HTTPS so that orcid.org can
+# send the browser back to it. 'sandbox' stays available for an experiment
+# that must not touch the real registry.
+#
+# A SANDBOX iD is not a production iD. The two registries number their iDs
+# independently, so the digits of a sandbox test account can belong to somebody
+# else on orcid.org. A sandbox iD on a roster that production ORCID signs in
+# against is therefore a record that a stranger could sign in as: never add one
+# to such a roster.
 ORCID_HOSTS = {'sandbox': 'https://sandbox.orcid.org', 'production': 'https://orcid.org'}
 ORCID_OAUTH_KEY = 'orcid_oauth'
-ORCID_OAUTH_SCOPE = '/authenticate'
+# openid, not /authenticate. ORCID grants the same thing for either (the iD),
+# but it honors prompt=login only on a request that includes openid, and
+# prompt=login is what makes a DIS sign-out mean something (see logout).
+ORCID_OAUTH_SCOPE = 'openid'
 ORCID_OAUTH_TIMEOUT = 10
+# Seconds a sign-in may spend at orcid.org before the state issued for it is
+# refused. Long enough to register or to recover a password there; short enough
+# that a saved copy of the cookie carrying the state is soon worth nothing.
+ORCID_STATE_SECONDS = 15 * 60
+# Left in the session by a DIS sign-out and cleared by the next sign-in. While
+# it is there, the trip to orcid.org asks for the ORCID password again instead
+# of riding the orcid.org session this browser may still hold.
+ORCID_REAUTH_KEY = 'orcid_reauth'
+# DIS's own page on getting an iD, linked from the sign-in page for anyone who
+# has none yet.
+ORCID_HELP_URL = 'https://hhmionline.sharepoint.com/sites/DataInfo/SitePages/ORCID.aspx'
+# Whether the sign-in page mentions the password form where sign-in through
+# orcid.org is on. It does not: DIS passwords are on their way out. The form
+# itself is kept, at /login?with=password, until the orcid.org route has been
+# in use long enough to be relied on alone; True puts the link to it back.
+PASSWORD_LINK_ON_SIGNIN = False
 
 
 def _signin_required(raw):
@@ -856,6 +916,23 @@ def api_token_user():
     return person
 
 
+def _session_lapsed():
+    ''' Whether the browser's sign-in is older than SESSION_HOURS
+
+        A session with no start time counts as lapsed. Every sign-in writes
+        one, so the only sessions without are those made before the limit
+        existed, and letting those stand would exempt exactly the oldest.
+        Keyword arguments:
+          None
+        Returns:
+          True if the sign-in should no longer be honored
+    '''
+    started = session.get(SESSION_STARTED_KEY)
+    if not isinstance(started, (int, float)):
+        return True
+    return time() - started > SESSION_HOURS * 3600
+
+
 def current_user():
     ''' The orcid document for the signed-in person, or None.
 
@@ -864,9 +941,10 @@ def current_user():
         nothing else, so replacing the interim password sign-in with orcid.org
         changes only what puts the iD into the session.
 
-        The session stores the iD alone; the document is looked up per request
-        and memoized on g, so a person removed from the roster, or newly failing
-        the access rule, loses access on their next request without any action.
+        The session stores the iD and when it was proven; the document is looked
+        up per request and memoized on g, so a person removed from the roster,
+        or newly failing the access rule, loses access on their next request
+        without any action. So does a sign-in older than SESSION_HOURS.
         Keyword arguments:
           None
         Returns:
@@ -877,6 +955,15 @@ def current_user():
     g.dis_user = None
     g.dis_user_ambiguous = False
     orcid = session.get(RESTRICTED_SESSION_KEY)
+    if orcid and _session_lapsed():
+        # Ended here rather than at the next restricted page: this is what every
+        # page, the avatar and the public gate ask, so a lapsed sign-in stops
+        # counting everywhere at once. Only the sign-in is dropped; whatever
+        # else the session holds is not this function's to discard.
+        print(f"Session lapsed for {orcid} (the limit is {SESSION_HOURS:g} hours)")
+        session.pop(RESTRICTED_SESSION_KEY, None)
+        session.pop(SESSION_STARTED_KEY, None)
+        orcid = None
     if not orcid:
         # No browser session: an API caller presenting a Bearer token resolves to
         # the same document a signed-in reader would, so one authorization model
@@ -1271,11 +1358,15 @@ def _forget_attempts(orcid):
 
 def _credential_count():
     ''' How many interim credentials exist
+
+        Only documents holding a password. user_auth also carries a document
+        for everybody who has signed in through orcid.org (see _record_sign_in),
+        and those open the password form to nobody.
         Returns:
           Count, or 0 if the collection is unreachable
     '''
     try:
-        return DB['dis'][AUTH_COLLECTION].count_documents({})
+        return DB['dis'][AUTH_COLLECTION].count_documents({"password": {"$exists": True}})
     except Exception:
         return 0
 
@@ -1291,10 +1382,15 @@ def _restriction_unavailable():
     if not app.secret_key:
         return ("DIS_SESSION_SECRET is not set, so this page cannot verify a sign-in."
                 " It must be set, and identical, in every replica.")
-    if not _credential_count():
-        return ("No sign-in credentials are configured, so nobody is permitted on this"
-                " page. Run utility/bin/manage_restricted_users.py --orcid <iD> --write"
-                " to add one.")
+    # Either door is enough. Sign-in through orcid.org stores no credential
+    # here, so a site that has issued no password - or has retired them all -
+    # still runs. Asked in this order because the ORCID answer costs no query.
+    if not orcid_oauth_config() and not _credential_count():
+        return ("No way to sign in is configured, so nobody is permitted on this"
+                " page. Set up sign-in through orcid.org (ORCID_CLIENT_ID,"
+                " ORCID_CLIENT_SECRET and DIS_ORCID_ENV), or run"
+                " utility/bin/manage_restricted_users.py --orcid <ORCiD> --write to"
+                " issue a password.")
     return None
 
 
@@ -1327,7 +1423,7 @@ def may_be_authorized(person):
     if not person:
         return False, "no record"
     if not person.get('orcid'):
-        return False, "no ORCID iD"
+        return False, "no ORCiD"
     if person.get('alumni') is True:
         return False, "alumni"
     return True, ""
@@ -2069,11 +2165,11 @@ def restricted(arg=None):
                     return make_response(render_template(
                         'error.html', urlroot=request.url_root,
                         title=render_warning("Could not identify you"),
-                        message="More than one person on the Janelia roster carries "
-                                "the ORCID iD you signed in with, so we cannot tell "
-                                "which of them you are. This page shows personal "
-                                "publication data, so it will not guess. Please ask "
-                                "for the duplicate roster records to be corrected."),
+                        message="DIS has the ORCiD you signed in with on record for "
+                                "more than one person, so we cannot tell which of "
+                                "them you are. This page shows personal publication "
+                                "data, so it will not guess. Please ask for the "
+                                "duplicate records to be corrected."),
                         409)
                 if session.get(RESTRICTED_SESSION_KEY):
                     # A valid-looking cookie for somebody the roster no longer
@@ -2127,6 +2223,47 @@ def restricted(arg=None):
     return decorate(arg) if callable(arg) else decorate
 
 
+def _start_session(orcid):
+    ''' Make this browser the signed-in person
+
+        The one place a session begins, for the password form and the orcid.org
+        callback alike, so that neither can leave out the start time
+        current_user() measures the session against.
+        Keyword arguments:
+          orcid: the iD that has just been proven and has passed the roster
+        Returns:
+          None
+    '''
+    # clear() first: whatever the browser was carrying - somebody else's
+    # sign-in, the mark a sign-out leaves, a pending ORCID state - ends here.
+    session.clear()
+    session[RESTRICTED_SESSION_KEY] = orcid
+    session[SESSION_STARTED_KEY] = int(time())
+    session.permanent = False
+
+
+def _record_sign_in(orcid):
+    ''' Stamp a completed sign-in on the person's user_auth document
+
+        Upserted: somebody who signs in through orcid.org has no document until
+        now, and last_seen, the cached photograph and the /access page all hang
+        off it. A document without a password is not a credential -
+        _credential_count does not count it and login() cannot match it - so
+        creating one admits nobody the roster had not already admitted.
+        Keyword arguments:
+          orcid: the iD that signed in
+        Returns:
+          None
+    '''
+    now = datetime.now()
+    try:
+        DB['dis'][AUTH_COLLECTION].update_one(
+            {"orcid": orcid},
+            {"$set": {"last_login": now}, "$setOnInsert": {"created": now}}, upsert=True)
+    except Exception:
+        pass    # a sign-in must not fail because a timestamp could not be written
+
+
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     '''
@@ -2173,14 +2310,8 @@ def login():
             person = DB['dis'].orcid.find_one({"orcid": orcid}) \
                      if (digest and matched) else None
             if digest and matched and may_sign_in(person):
-                session.clear()
-                session[RESTRICTED_SESSION_KEY] = orcid
-                session.permanent = False
-                try:
-                    DB['dis'][AUTH_COLLECTION].update_one(
-                        {"orcid": orcid}, {"$set": {"last_login": datetime.now()}})
-                except Exception:
-                    pass    # a sign-in must not fail because a timestamp could not be written
+                _start_session(orcid)
+                _record_sign_in(orcid)
                 _forget_attempts(orcid)
                 _refresh_photo(person)
                 print(f"Sign-in: {orcid} ({display_person_name(person)}) "
@@ -2195,11 +2326,11 @@ def login():
                 # Say so rather than claiming the password is wrong - it is
                 # not, and they would otherwise keep retyping it.
                 print(f"Sign-in REFUSED by the access rule: {orcid} from {request.remote_addr}")
-                note = render_warning("Those credentials are correct, but this ORCID iD "
+                note = render_warning("Those credentials are correct, but this ORCiD "
                                       "no longer has access. Please contact DIS.", 'warning')
             else:
                 print(f"Sign-in FAILED for {orcid!r} from {request.remote_addr}")
-                note = render_warning("That ORCID iD and password were not recognized.",
+                note = render_warning("That ORCiD and password were not recognized.",
                                       'warning')
     elif not ALLOW_HTTP_SESSION and not request.is_secure \
          and request.headers.get('X-Forwarded-Proto', 'http') != 'https':
@@ -2208,8 +2339,10 @@ def login():
         note = render_warning("This page is being served over plain HTTP, so the signed "
                               "cookie will not be stored. Set DIS_ALLOW_HTTP_SESSION=1 "
                               "for local testing.", 'warning')
-    # ORCID's brand guidelines: the iD icon is used as supplied and not altered,
-    # and it is written "ORCID iD" - lower-case i, upper-case D.
+    # ORCID's brand guidelines: the iD icon is used as supplied and not altered.
+    # DIS's pages call the organization ORCID and an identifier it issues an
+    # ORCiD (ORCID's own guidelines write "ORCID iD"). The button names the
+    # identifier, since that is what a person signs in with.
     icon = ("<img src='/static/images/ORCID-iD_icon_16x16.png' alt='' "
             "style='vertical-align:-2px; margin-right:4px;'>")
     # Derived from the server-side regex rather than retyped, so the two cannot
@@ -2217,18 +2350,20 @@ def login():
     # f-string below: {4} inside one is a replacement field, so writing the
     # quantifier inline renders "\d4" and nothing can ever match it.
     html_pattern = ORCID_RE.pattern.strip('^$')
-    html = f"""{note}
-<p>Signing in to DIS requires an <strong>ORCID iD</strong>. This is a site about
-published work, so the people who need it are authors - and an ORCID iD is how
-an author is identified unambiguously, whatever name they publish under.</p>
-
-<h4 style="margin-top:22px;">I have an ORCID iD</h4>
-<p>Enter it below with the password you were given. If you do not have a
-password yet, or have forgotten it, contact DIS.</p>
-<form method="post" action="{escape(url_for('login'))}" class="form-inline">
+    # Where sign-in through orcid.org is configured it IS the sign-in page. The
+    # password form is a view of its own (?with=password), one link away, for
+    # anyone who still holds a DIS password, and it is shown only when asked
+    # for or when it has just been used. Beside the ORCID button it took the
+    # page over: a browser fills it in with the password it saved, and the
+    # routine that orcid.org replaces looks like the way in. Where ORCID
+    # sign-in is off, the form is the page.
+    through_orcid = bool(orcid_oauth_config())
+    by_password = not through_orcid or request.method == 'POST' \
+                  or request.args.get('with') == 'password'
+    form = f"""<form method="post" action="{escape(url_for('login'))}" class="form-inline">
   <input type="hidden" name="next" value="{escape(nxt)}">
   <div class="form-group" style="margin-right:8px;">
-    <label for="orcid" style="margin-right:6px;">ORCID iD</label>
+    <label for="orcid" style="margin-right:6px;">ORCiD</label>
     <input class="form-control" type="text" id="orcid" name="orcid"
            placeholder="0000-0000-0000-0000" pattern="{html_pattern}"
            size="21" autocomplete="username" autofocus required>
@@ -2239,19 +2374,76 @@ password yet, or have forgotten it, contact DIS.</p>
            autocomplete="current-password" required>
   </div>
   <button type="submit" class="btn btn-outline-success">Sign in</button>
+</form>"""
+    # What happens after registering, where sign-in is through orcid.org: the
+    # nightly roster sync picks the new iD up, so DIS has to be asked only by
+    # someone who cannot wait for it.
+    once = ("Once you have one, it will sync with the DIS system overnight. If you "
+            "can't wait until tomorrow to log in, contact DIS so they can add it to "
+            "your Janelia record.")
+    if not by_password:
+        again = ""
+        if session.get(ORCID_REAUTH_KEY):
+            # Otherwise the person who signed out a moment ago wonders why
+            # orcid.org has stopped letting them straight back in.
+            again = ("<p style='color:#888; font-size:0.9em;'>You signed out of DIS in "
+                     "this browser, so orcid.org will ask for your password again. "
+                     "Signing out of DIS does not sign you out of orcid.org itself.</p>")
+        # A form, not a link dressed as a button: the stylesheet's a:link color
+        # would repaint the label. It is a GET, so next= reaches /login/orcid in
+        # the query string, which is where orcid_login reads it.
+        ways = f"""<h4 style="margin-top:22px;">I have an ORCiD</h4>
+<form method="get" action="{escape(url_for('orcid_login'))}">
+  <input type="hidden" name="next" value="{escape(nxt)}">
+  <button type="submit" class="btn btn-light">{icon}Sign in with your ORCiD</button>
 </form>
+<p style="margin-top:10px;">You sign in at orcid.org with your own ORCID password.
+orcid.org tells DIS which ORCiD is yours and nothing more, and DIS never sees
+the password.</p>
+{again}"""
+        footer = ""
+        if PASSWORD_LINK_ON_SIGNIN:
+            # Small and last on the page: it is for the few who still hold a
+            # password, not a second way in for everybody.
+            other = url_for('login', **{'with': 'password', 'next': nxt})
+            footer = f"""<p style="color:#888; font-size:0.9em; margin-top:22px;">Still using a
+password that DIS assigned? <a href="{escape(other)}">Sign in with it</a>.</p>"""
+    elif through_orcid:
+        other = url_for('login', next=nxt)
+        ways = f"""<h4 style="margin-top:22px;">I was given a DIS password</h4>
+<p>A password that DIS assigned before sign-in through orcid.org was available
+still works. Enter it with your ORCiD.</p>
+{form}
+<p style="margin-top:14px;">No DIS password?
+<a href="{escape(other)}">Sign in through orcid.org</a> instead.</p>"""
+        footer = ""
+    else:
+        ways = f"""<h4 style="margin-top:22px;">I have an ORCiD</h4>
+<p>Enter it below with the password you were given. If you do not have a
+password yet, or have forgotten it, contact DIS.</p>
+{form}"""
+        # Without orcid.org there is no way in until DIS has issued a password,
+        # so here the sync alone is not enough and DIS has to be asked.
+        once = ("Once you have one, contact DIS so it can be added to your Janelia record "
+                "and a password issued.")
+        footer = """<p style="color:#888; font-size:0.9em; margin-top:22px;">The password above is
+temporary. DIS will soon sign in through orcid.org directly, and you will use
+your ORCID credentials rather than one assigned here.</p>"""
+    html = f"""{note}
+<p>Signing in to DIS requires an <strong>ORCiD</strong>. This is a site about
+published work, so the people who need it are authors - and an ORCiD is how an
+author is identified unambiguously, whatever name they publish under.</p>
 
-<h4 style="margin-top:26px;">I do not have an ORCID iD</h4>
+{ways}
+
+<h4 style="margin-top:26px;">I do not have an ORCiD</h4>
 <p>Registering for one is free, takes a couple of minutes, and gives you an
 identifier that stays with you for the rest of your career - across name
 changes, institutions and fields.</p>
-<p>{icon}<a href="https://orcid.org/register" target="_blank"
-   rel="noopener">Register for an ORCID iD at orcid.org</a></p>
-<p>Once you have one, contact DIS so it can be added to your Janelia record and
-a password issued. The library staff are also happy to help you set one up.</p>
-<p style="color:#888; font-size:0.9em; margin-top:22px;">The password above is
-temporary. DIS will soon sign in through orcid.org directly, and you will use
-your ORCID credentials rather than one assigned here.</p>"""
+<p><a href="{escape(ORCID_HELP_URL)}" target="_blank"
+   rel="noopener">DIS instructions for getting one</a></p>
+<p>{once}</p>
+{footer}"""
     endpoint_access()
     response = make_response(render_template('general.html', urlroot=request.url_root,
                                              title="Sign in", html=html,
@@ -2263,6 +2455,11 @@ your ORCID credentials rather than one assigned here.</p>"""
 
 def orcid_oauth_config():
     ''' The ORCID OAuth client settings, or None if sign-in through ORCID is off
+
+        All three settings are needed. DIS_ORCID_ENV has no default: guessing
+        'sandbox' for a server that forgot it would send its people to a test
+        registry whose iDs are numbered independently of the real one, and
+        guessing 'production' would be worse.
         Keyword arguments:
           None
         Returns:
@@ -2270,7 +2467,7 @@ def orcid_oauth_config():
     '''
     client_id = os.environ.get('ORCID_CLIENT_ID', '').strip()
     secret = os.environ.get('ORCID_CLIENT_SECRET', '').strip()
-    env = os.environ.get('DIS_ORCID_ENV', 'sandbox').strip().lower()
+    env = os.environ.get('DIS_ORCID_ENV', '').strip().lower()
     if not client_id or not secret or env not in ORCID_HOSTS:
         return None
     return {"client_id": client_id, "client_secret": secret,
@@ -2288,18 +2485,23 @@ def orcid_redirect_uri():
            or url_for('orcid_callback', _external=True)
 
 
-def orcid_authorize_url(cfg, state):
+def orcid_authorize_url(cfg, state, fresh=False):
     ''' The orcid.org page that asks the person to sign in
         Keyword arguments:
           cfg: settings from orcid_oauth_config
-          state: one-time value to check on the way back
+          state: value to check on the way back
+          fresh: True to have ORCID ask for the password even if this browser
+                 is already signed in there (prompt=login, which ORCID honors
+                 only alongside the openid scope)
         Returns:
           URL string
     '''
-    query = urlencode({"client_id": cfg['client_id'], "response_type": "code",
-                       "scope": ORCID_OAUTH_SCOPE, "redirect_uri": orcid_redirect_uri(),
-                       "state": state})
-    return f"{cfg['host']}/oauth/authorize?{query}"
+    query = {"client_id": cfg['client_id'], "response_type": "code",
+             "scope": ORCID_OAUTH_SCOPE, "redirect_uri": orcid_redirect_uri(),
+             "state": state}
+    if fresh:
+        query['prompt'] = 'login'
+    return f"{cfg['host']}/oauth/authorize?{urlencode(query)}"
 
 
 def orcid_exchange_code(cfg, code):
@@ -2390,15 +2592,23 @@ def orcid_login():
     '''
     cfg = orcid_oauth_config()
     if not app.secret_key or not cfg:
+        if not cfg:
+            # Said here, where somebody has just tried to use it, because a
+            # missing DIS_ORCID_ENV otherwise looks exactly like missing keys.
+            print("ORCID sign-in is off: it needs ORCID_CLIENT_ID, ORCID_CLIENT_SECRET and "
+                  "DIS_ORCID_ENV ('sandbox' or 'production')")
         return _orcid_signin_page(
             "ORCID sign-in unavailable",
             "Sign-in through orcid.org is not configured on this server.", 503)
     state = secrets.token_urlsafe(24)
     # Held in the signed session cookie, which the callback (a top-level GET
-    # from orcid.org, so SameSite=Lax sends it) reads once and discards.
-    session[ORCID_OAUTH_KEY] = {"state": state,
+    # from orcid.org, so SameSite=Lax sends it) reads once and discards. "at"
+    # is when it was issued: the callback refuses a state that is too old.
+    session[ORCID_OAUTH_KEY] = {"state": state, "at": int(time()),
                                 "next": _safe_next(request.values.get('next'))}
-    return redirect(orcid_authorize_url(cfg, state))
+    # After a DIS sign-out, ask ORCID for the password again rather than ride
+    # the orcid.org session this browser may still hold (see logout).
+    return redirect(orcid_authorize_url(cfg, state, bool(session.get(ORCID_REAUTH_KEY))))
 
 
 @app.route('/login/orcid/callback')
@@ -2425,25 +2635,38 @@ def orcid_callback():
       '400':
         description: The sign-in could not be verified
       '403':
-        description: Authenticated by ORCID but not permitted by the roster
+        description: Authenticated by ORCID but not permitted by DIS
+      '429':
+        description: Too many failed sign-ins from this address
     '''
     cfg = orcid_oauth_config()
     if not app.secret_key or not cfg:
         return _orcid_signin_page(
             "ORCID sign-in unavailable",
             "Sign-in through orcid.org is not configured on this server.", 503)
-    # Popped, so a callback URL cannot be replayed against the same session.
+    # Popped, so the Back button or a reload in this browser finds no state and
+    # is refused. That is all popping can promise: the state rides in a signed
+    # cookie, not on the server, so a saved copy of that cookie still carries
+    # it. The time limit is what bounds such a copy, and ORCID's code can be
+    # exchanged once, so a callback replayed from one has nothing left to trade.
     pending = session.pop(ORCID_OAUTH_KEY, None)
     if not isinstance(pending, dict) or not pending.get('state') \
-       or not secrets.compare_digest(str(pending['state']), request.args.get('state', '')):
+       or not secrets.compare_digest(str(pending['state']), request.args.get('state', '')) \
+       or time() - (pending.get('at') or 0) > ORCID_STATE_SECONDS:
+        # Whatever page was being asked for is kept when it is known: taking
+        # too long at orcid.org should cost one more click, not the destination.
+        again = url_for('orcid_login', next=_safe_next(pending.get('next'))) \
+                if isinstance(pending, dict) else url_for('orcid_login')
         return _orcid_signin_page(
             "Sign-in could not be verified",
             "This sign-in was not started from this browser, or it took too long. "
-            f"<a href='{escape(url_for('orcid_login'))}'>Start again</a>.", 400)
+            f"<a href='{escape(again)}'>Start again</a>.", 400)
     nxt = _safe_next(pending.get('next'))
     if request.args.get('error'):
-        # access_denied is the person pressing Deny on ORCID's page.
-        print(f"ORCID sign-in not completed: {request.args.get('error')}")
+        # access_denied is the person pressing Deny on ORCID's page. The value
+        # is the caller's own text, so it is logged with !r and cut short: a
+        # newline in it would otherwise start a log line of the caller's choosing.
+        print(f"ORCID sign-in not completed: {request.args.get('error')[:100]!r}")
         return _orcid_signin_page(
             "Sign-in not completed",
             "orcid.org did not complete the sign-in. "
@@ -2452,8 +2675,24 @@ def orcid_callback():
     if not code:
         return _orcid_signin_page("Sign-in could not be verified",
                                   "orcid.org returned no authorization code.", 400)
+    # The exchange below is a call to orcid.org made on the say-so of whoever
+    # sent this callback, and it holds a worker until ORCID answers. Sign-ins
+    # that do not end signed in are counted against the caller's address, in
+    # the same collection as the password form's, and an address over the limit
+    # is refused before ORCID is called. The iD is not known yet, so there is
+    # only the address to count under.
+    retry_after = _too_many_attempts('')
+    if retry_after:
+        minutes = -(-retry_after // 60)
+        print(f"ORCID sign-in THROTTLED from {request.remote_addr}")
+        response = _orcid_signin_page(
+            "Too many sign-in attempts",
+            f"Try again in {minutes} minute{'s' if minutes != 1 else ''}.", 429)
+        response.headers['Retry-After'] = str(retry_after)
+        return response
     orcid, why = orcid_exchange_code(cfg, code)
     if not orcid:
+        _note_failed_attempt('')
         print(f"ORCID sign-in FAILED: {why}")
         return _orcid_signin_page(
             "Sign-in failed",
@@ -2463,27 +2702,34 @@ def orcid_callback():
     if refusal:
         print(f"ORCID sign-in REFUSED ({refusal}) for {orcid} from {request.remote_addr}")
         if refusal == 'unavailable':
-            return _orcid_signin_page("Sign-in unavailable",
-                                      "The roster could not be read. Please try again.", 503)
+            return _orcid_signin_page(
+                "Sign-in unavailable",
+                "DIS could not look up your ORCiD just now. Please try again.", 503)
+        # Counted, as the password form counts correct credentials the access
+        # rule refuses: each one cost a call to ORCID. Not counted above, where
+        # the failure was this site's own roster being unreadable.
+        _note_failed_attempt('')
         if refusal == 'ambiguous':
             return _orcid_signin_page(
                 "Could not identify you",
-                "More than one person on the Janelia roster carries the ORCID iD you "
-                "signed in with, so we cannot tell which of them you are. Please ask "
-                "for the duplicate roster records to be corrected.", 409)
+                "DIS has the ORCiD you signed in with on record for more than one "
+                "person, so we cannot tell which of them you are. Please ask for the "
+                "duplicate records to be corrected.", 409)
         if refusal == 'unknown':
             return _orcid_signin_page(
-                "ORCID iD not recognized",
-                f"orcid.org confirmed you as <strong>{escape(orcid)}</strong>, but that "
-                "iD is not on the Janelia roster. If this is your iD and you work at "
-                "Janelia, contact DIS so it can be added to your record.", 403)
+                "ORCiD not recognized",
+                f"orcid.org confirmed you as <strong>{escape(orcid)}</strong>, but DIS "
+                "does not have that ORCiD on record. If you work at Janelia and have "
+                "just registered it, it will sync with the DIS system overnight. If "
+                "you can't wait until tomorrow to log in, contact DIS so they can add "
+                "it to your Janelia record.", 403)
         return _orcid_signin_page(
             "No access",
-            f"orcid.org confirmed you as <strong>{escape(orcid)}</strong>, but this iD "
-            "no longer has access. Please contact DIS.", 403)
-    session.clear()
-    session[RESTRICTED_SESSION_KEY] = orcid
-    session.permanent = False
+            f"orcid.org confirmed you as <strong>{escape(orcid)}</strong>, but this "
+            "ORCiD no longer has access. Please contact DIS.", 403)
+    _start_session(orcid)
+    # Before the photograph: _refresh_photo updates the document this creates.
+    _record_sign_in(orcid)
     _refresh_photo(person)
     print(f"Sign-in via orcid.org ({cfg['env']}): {orcid} ({display_person_name(person)}) "
           f"from {request.remote_addr}")
@@ -2664,7 +2910,7 @@ def profile():
             "</td></tr>"
     html += f"<tr><td>Family name:</td><td>{escape(', '.join(sorted(person.get('family') or [])))}" \
             "</td></tr>"
-    html += f"<tr><td>ORCID:</td><td><a href='{ORCID}{escape(orcid)}' target='_blank' " \
+    html += f"<tr><td>ORCiD:</td><td><a href='{ORCID}{escape(orcid)}' target='_blank' " \
             f"rel='noopener'>{escape(orcid)}</a></td></tr>"
     if person.get('userIdO365'):
         link = f"<a href='{WORKDAY}{escape(person['userIdO365'])}' target='_blank'>" \
@@ -2761,7 +3007,7 @@ def mymetrics():
         return render_error("Could not get your publications", err)
     ident = "<table class='borderless'>" \
             + f"<tr><td>Name:</td><td>{escape(display_person_name(person))}</td></tr>" \
-            + f"<tr><td>ORCID:</td><td><a href='{ORCID}{escape(person['orcid'])}' " \
+            + f"<tr><td>ORCiD:</td><td><a href='{ORCID}{escape(person['orcid'])}' " \
             + f"target='_blank' rel='noopener'>{escape(person['orcid'])}</a></td></tr>"
     tenure = janelia_tenure(person)
     if tenure:
@@ -2796,7 +3042,18 @@ def logout():
     # people out. A GET here goes to where the button is.
     if request.method != 'POST':
         return redirect(url_for('profile'))
-    session.pop(RESTRICTED_SESSION_KEY, None)
+    # Everything the sign-in put in the session goes, not only the iD.
+    session.clear()
+    if orcid_oauth_config():
+        # Signing out of DIS does not sign anybody out of orcid.org: that
+        # session is ORCID's own, in this same browser. Without this mark, the
+        # next person to press "Sign in with ORCID" here would be let straight
+        # back in as the one who just left, with no password asked. The mark
+        # makes that next trip ask for it (see orcid_login). It is kept as a
+        # permanent cookie so that it outlives the browser being closed, which
+        # the orcid.org session can do as well; the next sign-in clears it.
+        session[ORCID_REAUTH_KEY] = True
+        session.permanent = True
     resp = redirect('/')
     # A GitHub token remembered for the CITATION.cff builder was kept for this sign-in
     # (see CFF_KEPT_COOKIE), and goes with it.
@@ -3401,8 +3658,8 @@ def get_dup_color(occur):
             match = re.search(r"Affiliations: (\S*)", occ)
             if match and match.group(0) not in affiliation:
                 affiliation.append(match.group(0))
-        if 'ORCID' in occ:
-            match = re.search(r"ORCID: (\S*)", occ)
+        if 'ORCiD' in occ:
+            match = re.search(r"ORCiD: (\S*)", occ)
             if match and match.group(0) not in orcid:
                 orcid.append(match.group(0))
     if len(affiliation) == len(occur):
@@ -3471,7 +3728,7 @@ def add_to_name(given, name, grow):
     if 'userIdO365' in grow:
         comp.append(f"User ID: <a href='/peoplerec/{grow['userIdO365']}'>{grow['userIdO365']}</a>")
     if 'orcid' in grow:
-        comp.append(f"ORCID: {grow['orcid']}")
+        comp.append(f"ORCiD: {grow['orcid']}")
     if 'affiliations' in grow:
         comp.append("Affiliations: " + ", ".join(grow['affiliations']))
     if 'alumni' in grow:
@@ -3618,7 +3875,7 @@ def get_dois_for_orcid(oid, orc):
 # never deposited. That is what the per-row "check" button is for, and why every amber
 # row carries one.
 EVIDENCE = {'asserted': ('Janelia affiliation', '#89c242', 3),
-            'ORCID': ('ORCID', '#a8c4e0', 2),
+            'ORCID': ('ORCiD', '#a8c4e0', 2),
             'name': ('Name', '#d8a657', 1)}
 
 
@@ -3783,7 +4040,7 @@ def credit_mark_help(you=False):
     indicates that automated or manual curation has determined that {who} contributed to
     the publication while {they_were} a Janelia employee. It is not uncommon for check
     marks to not appear for former employees. A publication without one most likely means
-    affiliation or ORCID information was not provided to Crossref/DataCite. If one of
+    affiliation or ORCiD information was not provided to Crossref/DataCite. If one of
     {their} publications has no check, or is missing altogether, please email the DOI to
     the Library at {LIBRARY}.</p>
     """
@@ -3940,7 +4197,7 @@ def generate_works_table(rows, name=None, show="full", eid=None, orc=None):
     # describing a checkmark that isn't there.
     if eid:
         preamble = "<p>The works below were searched for using this author's name " \
-                   "and ORCID.</p>" + credit_mark_help()
+                   "and ORCiD.</p>" + credit_mark_help()
         # The deposit column and its check buttons render only when orc is set, so
         # describe them only then - a name search has neither.
         if orc:
@@ -4318,7 +4575,7 @@ def deposit_logos(counts, px=25, orcid=None, exclude=None):
     if orcid:
         logo = next(lg for nm, lg, _ in PERSON_PLATFORMS if nm == 'ORCID')
         out += (f"<a href='{ORCID}{escape(orcid)}' target='_blank'>"
-                + _platform_logo_img('ORCID', logo, f"ORCID {orcid}", px) + "</a>")
+                + _platform_logo_img('ORCID', logo, f"ORCiD {orcid}", px) + "</a>")
     for name, logo, query in PERSON_PLATFORMS:
         if not query or name == exclude:
             continue
@@ -4523,7 +4780,7 @@ def person_platform_logos(orc):
         count = counts.get(name, 0) if query else 0
         held, also, profile, search = "account", None, None, None
         if name == 'ORCID':
-            has_account, held = bool(orcid), "iD"
+            has_account, held = bool(orcid), "ORCiD"
         elif name == 'figshare':
             has_account = bool(account)
         elif name == 'Zenodo':
@@ -4532,7 +4789,7 @@ def person_platform_logos(orc):
             has_account = False
             search = zenodo_orcid_search(eid, orcid) if count else None
             if search:
-                also = "link searches Zenodo for their ORCID iD"
+                also = "link searches Zenodo for their ORCiD"
         elif name == 'GitHub':
             has_account = bool(github)
             if github_source == 'repository':
@@ -4612,7 +4869,7 @@ def get_orcid_from_db(oid, use_eid=False, bare=False, show="full"):
             payload = {'userIdO365' if use_eid else 'orcid': oid}
             orc = DB['dis'].orcid.find_one(payload)
     except Exception as err:
-        raise CustomException(err, "Could not find_one in orcid collection by ORCID ID.") from err
+        raise CustomException(err, "Could not find_one in orcid collection by ORCiD.") from err
     if not orc:
         return "", [], ""
     full_name = " ".join([orc['given'][0], orc['family'][0]])
@@ -4624,7 +4881,7 @@ def get_orcid_from_db(oid, use_eid=False, bare=False, show="full"):
                  + f"onclick=\"copyText('{orc['orcid']}')\">" \
                  + "<i class='fas fa-regular fa-copy shadow' " \
                  + "style='background-color:transparent'></i></button>"
-        html += f"<tr><td>ORCID:</td><td><a href='{ORCID}{orc['orcid']}'>" \
+        html += f"<tr><td>ORCiD:</td><td><a href='{ORCID}{orc['orcid']}'>" \
                 + f"{orc['orcid']}</a>{cpaste}</td></tr>"
     if 'userIdO365' in orc:
         link = "<a href='" + f"{WORKDAY}{orc['userIdO365']}" \
@@ -4771,9 +5028,9 @@ def generate_user_table(rows, download=None):
             # page as author links elsewhere in the app (UI-audit row 226).
             link = f"<a href='/userui/{row['orcid']}'>{row['orcid']}</a>"
         elif row.get('userIdO365'):
-            link = f"<a href='/userui/{row['userIdO365']}'>No ORCID found</a>"
+            link = f"<a href='/userui/{row['userIdO365']}'>No ORCiD found</a>"
         else:
-            link = f"<a href='/unvaluserui/{row['_id']}'>No ORCID found</a>"
+            link = f"<a href='/unvaluserui/{row['_id']}'>No ORCiD found</a>"
         given = ', '.join(sorted(row.get('given', [])))
         family = ', '.join(sorted(row.get('family', [])))
         # Affiliations = affiliations + managed orgs, deduped/sorted, each a /tag/ link.
@@ -4787,14 +5044,14 @@ def generate_user_table(rows, download=None):
         trows.append([safe(link), given, family, safe(affil_html), safe(' '.join(badges))])
         dl_rows.append([row.get('orcid', ''), given, family, ', '.join(affs),
                         'Yes' if is_alum else ''])
-    header = ['ORCID', 'Given name(s)', 'Family name(s)', 'Affiliations', 'Status']
+    header = ['ORCiD', 'Given name(s)', 'Family name(s)', 'Affiliations', 'Status']
     table = render_table(header, trows, table_id='ops', row_classes=row_classes)
     cbutton = "<button class=\"btn btn-outline-warning\" " \
               + "onclick=\"toggler('ops', 'other', 'totalrowsa');\">" \
               + "Filter for current authors</button>"
     html = cbutton + table
     if download:
-        dl_header = ['ORCID', 'Given name(s)', 'Family name(s)', 'Affiliations',
+        dl_header = ['ORCiD', 'Given name(s)', 'Family name(s)', 'Affiliations',
                      'Former employee']
         content = ''.join('\t'.join(r) + '\n' for r in dl_rows)
         html = create_downloadable(download, dl_header, content) + html
@@ -6172,11 +6429,11 @@ def get_badges(auth, ignore_match=False, who=None):
         if 'employeeId' not in auth or not auth['employeeId']:
             badges.append(f"{tiny_badge('alumni', 'No employee ID')}")
         if 'orcid' not in auth or not auth['orcid']:
-            badges.append(f"{tiny_badge('noorcid', 'No ORCID')}")
+            badges.append(f"{tiny_badge('noorcid', 'No ORCiD')}")
         if auth['asserted']:
             badges.append(f"{tiny_badge('asserted', 'Janelia affiliation')}")
         elif 'match' in auth and auth['match'] == 'ORCID':
-            badges.append(f"{tiny_badge('orcid', 'ORCID' if ignore_match else 'ORCID match')}")
+            badges.append(f"{tiny_badge('orcid', 'ORCiD' if ignore_match else 'ORCiD match')}")
         elif 'match' in auth and auth['match'] == 'name' and not ignore_match:
             badges.append(f"{tiny_badge('name', 'Name match')}")
         worker_badge(auth, badges)
@@ -6195,7 +6452,7 @@ def get_badges(auth, ignore_match=False, who=None):
         if 'asserted' in auth and auth['asserted']:
             badges.append(f"{tiny_badge('asserted', 'Janelia affiliation')}")
         if 'match' in auth and auth['match'] == 'ORCID':
-            badges.append(f"{tiny_badge('orcid', 'ORCID match')}")
+            badges.append(f"{tiny_badge('orcid', 'ORCiD match')}")
     return badges
 
 
@@ -6314,7 +6571,7 @@ def add_orcid_badges(orc):
     if 'duplicate_name' in orc:
         badges.append(tiny_badge('warning', 'Duplicate name'))
     if 'orcid' not in orc or not orc['orcid']:
-        badges.append(f"{tiny_badge('noorcid', 'No ORCID')}")
+        badges.append(f"{tiny_badge('noorcid', 'No ORCiD')}")
     if 'alumni' in orc:
         badges.append(tiny_badge('alumni', 'Former employee'))
     if 'employeeId' not in orc:
@@ -6888,7 +7145,7 @@ def _register_openapi_components(spec):
         "type": "object",
         "additionalProperties": True,
         "description": "A public ORCID profile as returned by the ORCID API. For an "
-                       "unknown iD this instead carries ORCID's error payload (an "
+                       "unknown ORCiD this instead carries ORCID's error payload (an "
                        "'error-code' field), still with a 200 status."})
     spec.components.schema("DoiDate", {
         "type": "object",
@@ -6904,14 +7161,14 @@ def _register_openapi_components(spec):
             "authors": {"type": "integer", "description": "Authors with this affiliation"},
             "authors_with_orcid": {"type": "integer"},
             "orcid_percent": {"type": "number",
-                              "description": "Percent of authors that have an ORCID iD"},
+                              "description": "Percent of authors that have an ORCiD"},
             "suporg": {"type": "string",
                        "enum": ["active", "inactive", "no code", "none"],
                        "description": "Supervisory-org status of the affiliation"}}})
     spec.components.schema("OrcidPerson", {
         "type": "object",
-        "description": "An ORCID collection record (person). _id and employeeId are "
-                       "omitted from responses.",
+        "description": "An author record: names, ORCiD and affiliations as DIS holds "
+                       "them. _id and employeeId are omitted from responses.",
         "properties": {
             "orcid": {"type": "string"},
             "given": {"type": "array", "items": {"type": "string"},
@@ -8541,11 +8798,11 @@ def show_oid_works(oid):
     result['data'] = []
     row = DL.single_orcid_lookup(oid, DB['dis'].orcid)
     if not row:
-        raise InvalidUsage(f"ORCID {oid} was not found", 404)
+        raise InvalidUsage(f"ORCiD {oid} was not found", 404)
     if 'employeeId' in row:
         eid = row['employeeId']
     else:
-        raise InvalidUsage(f"ORCID {oid} has no employeee ID", 404)
+        raise InvalidUsage(f"ORCiD {oid} has no employeee ID", 404)
     try:
         rows = DB['dis'].dois.find({"jrc_author": eid}, {'_id': 0})
     except Exception as err:
@@ -8559,9 +8816,9 @@ def show_oid_works(oid):
 @app.route('/orcidapi/<string:oid>')
 def show_oidapi(oid):
     '''
-    Show an ORCID ID (using the ORCID API)
-    Fetch the public ORCID profile for an ORCID iD directly from the ORCID API. An
-    unknown iD is not an error - ORCID's own error payload is returned in "data" with
+    Show an ORCiD (using the ORCID API)
+    Fetch the public ORCID profile for an ORCiD directly from the ORCID API. An
+    unknown ORCiD is not an error - ORCID's own error payload is returned in "data" with
     a 200 status.
     ---
     tags:
@@ -8573,10 +8830,10 @@ def show_oidapi(oid):
         schema:
           type: string
           example: 0000-0001-8090-2810
-        description: ORCID iD
+        description: ORCiD
     responses:
       '200':
-        description: ORCID profile (or ORCID's error payload for an unknown iD)
+        description: ORCID profile (or ORCID's error payload for an unknown ORCiD)
         content:
           application/json:
             schema:
@@ -8602,8 +8859,8 @@ def show_oidapi(oid):
 @app.route('/orcidworks/<string:oid>')
 def show_orcidworks(oid):
     '''
-    Return works for an ORCID ID
-    For an ORCID iD, return its Janelia DOIs (with publishing dates), the most recent
+    Return works for an ORCiD
+    For an ORCiD, return its Janelia DOIs (with publishing dates), the most recent
     Janelia DOI, the full ORCID profile, and any works found on ORCID that are not yet
     in the DIS database.
     ---
@@ -8616,7 +8873,7 @@ def show_orcidworks(oid):
         schema:
           type: string
           example: 0000-0001-8090-2810
-        description: ORCID iD
+        description: ORCiD
     responses:
       '200':
         description: Janelia DOIs, latest Janelia DOI, ORCID profile, and other works
@@ -10140,7 +10397,7 @@ def _service_form(me):
             "placeholder='what runs under it, and why'></td></tr>"
             "<tr><td>Owner</td><td><input name='owner' size='24' "
             f"value='{escape(me.get('orcid') or '')}' required> "
-            "<span style='font-size:10pt;color:#a8c4e0'>ORCID iD of the person "
+            "<span style='font-size:10pt;color:#a8c4e0'>ORCiD of the person "
             "accountable for it. The account stops working when they do.</span></td></tr>"
             "<tr><td>Expires</td><td><input name='expires' type='date'> "
             "<span style='font-size:10pt;color:#a8c4e0'>optional</span></td></tr>"
@@ -10188,7 +10445,7 @@ def _save_service_account(me):
         if not name:
             return render_warning("A name is required.", 'warning'), ""
         if not ORCID_RE.match(owner):
-            return render_warning("The owner must be a well-formed ORCID iD.",
+            return render_warning("The owner must be a well-formed ORCiD.",
                                   'warning'), ""
         allowed, why = may_be_authorized(DB['dis'].orcid.find_one({"orcid": owner}))
         if not allowed:
@@ -10276,6 +10533,21 @@ def js_string(message):
     return escape(json.dumps(message))
 
 
+def audit_action_label(action):
+    """ An audit action as the History table words it
+
+        The stored name is left as it is: it is a value, and events already
+        recorded carry it. Only the wording shown changes. Underscores open up,
+        and an identifier is written the way every page writes it, so
+        "orcid_added" is shown as "ORCiD added".
+        Keyword arguments:
+          action: the stored action name
+        Returns:
+          The wording for the What column
+    """
+    return str(action or '').replace('_', ' ').replace('orcid', 'ORCiD')
+
+
 def history_html(key, kind=AUDIT_PERSON):
     """ The History section for one record
 
@@ -10301,7 +10573,7 @@ def history_html(key, kind=AUDIT_PERSON):
             # wrapped in safe(), so pre-escaping here showed the reader
             # &#x27; and &gt; instead of quotes and arrows.
             rows.append([str(ev.get('timestamp') or '')[:19],
-                         str(ev.get('action') or '').replace('_', ' '),
+                         audit_action_label(ev.get('action')),
                          safe(actor), str(ev.get('notes') or '')])
         html += render_table(['When', 'What', 'Who', 'Detail'], rows,
                              table_id='history', css='tablesorter standard-scroll')
@@ -10464,7 +10736,7 @@ def _save_service_edit(acct, me):
     if action == 'details':
         owner = (request.form.get('owner') or '').strip()
         if not ORCID_RE.match(owner):
-            return render_warning("The owner must be a well-formed ORCID iD.",
+            return render_warning("The owner must be a well-formed ORCiD.",
                                   'warning'), ""
         allowed, why = may_be_authorized(DB['dis'].orcid.find_one({"orcid": owner}))
         if not allowed:
@@ -10662,7 +10934,12 @@ def _granted(doc):
 
 
 def _signin_rows():
-    """ Everyone who can sign in, and when they last did
+    """ Everyone with a sign-in record, and when they last signed in
+
+        A user_auth document, which is written when a password is issued and at
+        any sign-in, through the password form or through orcid.org. It is not
+        the list of who CAN sign in: with ORCID sign-in on, that is everybody on
+        the roster who passes may_sign_in().
         Returns:
           (header, rows, counts dict)
     """
@@ -10923,11 +11200,18 @@ def show_access():
         ("Tokens never used", f"{tcount['unused']:,}",
          'crimson' if tcount['unused'] else None),
     ], div_id='access-stats')
-    html += ("<h4 style='margin-top:24px'>People who can sign in</h4>"
+    # Not "who can sign in": with sign-in through orcid.org on, that is everyone
+    # on the roster who passes the access rule, and a row appears here only once
+    # somebody has signed in or been issued a password.
+    whom = ("Anyone whose ORCiD DIS has on record and who passes the access rule can "
+            "sign in through orcid.org; a row appears here at their first sign-in. "
+            if orcid_oauth_config() else "")
+    html += ("<h4 style='margin-top:24px'>People with a sign-in record</h4>"
              + (render_table(shead, srows, table_id='signin',
                              css='tablesorter standard-scroll')
                 if srows else render_warning("Nobody has signed in yet.", 'warning'))
              + "<div style='font-size:0.85em; color:#a8c4e0; max-width:760px'>"
+             + whom +
              "<b>Last seen</b> is the last request this person made, not whether "
              "they are here now. A session is a signed cookie: closing the tab "
              "tells the server nothing, so there is no list of open sessions to "
@@ -11000,7 +11284,7 @@ def show_authorizations():
             found = list(DB['dis'].orcid.find({"$or": [{"family": pat}, {"given": pat}]})
                          .limit(50))
         except Exception as err:
-            return render_error("Could not search the roster", err)
+            return render_error("Could not search the author records", err)
         if found:
             frows = []
             for o in sorted(found, key=lambda r: (display_person_name(r) or '').lower()):
@@ -11021,7 +11305,8 @@ def show_authorizations():
                                        'warning')
         else:
             # render_warning escapes its own message - see tests/test_escaping.py
-            html += render_warning(f"No roster record starts with {query}.", 'warning')
+            html += render_warning(
+                f"No author record has a name that starts with {query}.", 'warning')
     endpoint_access()
     return make_response(render_template('general.html', urlroot=request.url_root,
                                          title="Authorizations", html=html,
@@ -11163,16 +11448,16 @@ def _save_person_field(orc, me):
         # Add-only, deliberately. The iD is what a session is keyed by and what
         # apply_orcids.py fills in; changing or removing one here would detach a
         # person from their own sign-in and from the works matched by it.
-        return render_warning("This record already has an ORCID iD. It cannot be "
+        return render_warning("This record already has an ORCiD. It cannot be "
                               "changed or removed here.", 'warning')
     if not ORCID_RE.match(oid):
-        return render_warning("That is not a well-formed ORCID iD "
+        return render_warning("That is not a well-formed ORCiD "
                               "(0000-0000-0000-0000).", 'warning')
     clash = DB['dis'].orcid.find_one({"orcid": oid})
     if clash:
         # Two roster records on one iD is exactly the ambiguity current_user()
         # refuses to resolve, so allowing it would manufacture a lockout.
-        return render_warning(f"{oid} is already on another roster record "
+        return render_warning(f"{oid} is already on another author record "
                               f"({display_person_name(clash) or 'unnamed'}).",
                               'warning')
     try:
@@ -11315,7 +11600,7 @@ def edit_person(rid):
     if not orc:
         return render_template('warning.html', urlroot=request.url_root,
                                title=render_warning("No such person", 'warning'),
-                               message="That roster record does not exist.")
+                               message="That author record does not exist.")
     me = current_user() or {}
     eligible, why = may_be_authorized(orc)
     note = ""
@@ -11334,7 +11619,7 @@ def edit_person(rid):
             note = _save_person_field(orc, me)
         elif not eligible:
             note = render_warning(f"This person cannot hold an authorization ({why}). "
-                                  "An ORCID iD is required, and alumni are excluded.",
+                                  "An ORCiD is required, and alumni are excluded.",
                                   'warning')
         else:
             note = _save_authorizations(orc, me)
@@ -11414,12 +11699,12 @@ def edit_person(rid):
     # the first record without an iD. Stripped of its anchors because the HTML
     # pattern attribute is implicitly anchored.
     html_pattern = ORCID_RE.pattern.strip('^$')
-    html += "<h4 style='margin-top:20px'>ORCID iD</h4>"
+    html += "<h4 style='margin-top:20px'>ORCiD</h4>"
     if orc.get('orcid'):
         html += f"<a href='{ORCID}{escape(orc['orcid'])}' target='_blank'>" \
                 + f"{escape(orc['orcid'])}</a>" \
                 + "<div style='font-size:0.85em; color:#a8c4e0; max-width:620px'>" \
-                + "An iD is added once and not changed or removed here: it is " \
+                + "An ORCiD is added once and not changed or removed here: it is " \
                 + "what a sign-in is keyed by and what matches this person's " \
                 + "deposited works.</div>"
     else:
@@ -11431,9 +11716,9 @@ def edit_person(rid):
                 + "<button type='submit' class='btn btn-warning'>Add</button>" \
                 + "</div></div></form>" \
                 + "<div style='font-size:0.85em; color:#a8c4e0; max-width:620px'>" \
-                + "No iD on this record. Adding one is what makes the person " \
+                + "No ORCiD on this record. Adding one is what makes the person " \
                 + "eligible to hold an authorization, and lets their deposited " \
-                + "works be matched by iD rather than by name alone. It can be " \
+                + "works be matched by ORCiD rather than by name alone. It can be " \
                 + "added once; it is not editable afterwards.</div>"
 
     # ----- names -----
@@ -11453,9 +11738,12 @@ def edit_person(rid):
     html += "<h4 style='margin-top:28px'>Authorizations</h4>"
     if not eligible:
         html += render_warning(f"This person cannot hold an authorization ({why}). "
-                               "An ORCID iD is required, and alumni are excluded.",
+                               "An ORCiD is required, and alumni are excluded.",
                                'warning')
-    elif not _auth_record(orc.get('orcid') or ''):
+    elif not orcid_oauth_config() and not _auth_record(orc.get('orcid') or ''):
+        # Only where the password form is the one door. With sign-in through
+        # orcid.org on, anybody eligible can already sign in, and a grant made
+        # here is in force the first time they do.
         html += render_warning("This person has no sign-in, so an authorization "
                                "granted here does nothing until one is issued with "
                                "manage_restricted_users.py.", 'warning')
@@ -11551,7 +11839,7 @@ def dois_mytags(year='All', show='full'):
     ident = "<table class='borderless'>"
     if name:
         ident += f"<tr><td>Name:</td><td>{escape(name)}</td></tr>"
-    ident += f"<tr><td>ORCID:</td><td><a href='{ORCID}{escape(orcid)}'>" \
+    ident += f"<tr><td>ORCiD:</td><td><a href='{ORCID}{escape(orcid)}'>" \
              + f"{escape(orcid)}</a></td></tr>"
     tenure = janelia_tenure(row)
     if tenure:
@@ -12644,7 +12932,7 @@ def curate_panel(doi, row, authors=None, pending=None, held=None):
         body = render_table(['Author', 'Evidence', 'Status', ''], trows,
                             table_id='curate-authors', css='standard curate-table')
     else:
-        body = "<p>No author on this paper matches anyone on the Janelia roster.</p>"
+        body = "<p>No author on this paper matches anyone in DIS's records.</p>"
     if unlisted:
         body += (f"<p style='{muted}'>{unlisted:,} other "
                  f"author{'s' if unlisted != 1 else ''} with no Janelia evidence "
@@ -12680,9 +12968,9 @@ def curate_panel(doi, row, authors=None, pending=None, held=None):
              "with the event on the Processing tab.</p>"
              f"{ACKTAG_HELP}"
              "<p><b>Tags</b> marked <i>from</i> an author come from that author's "
-             "roster record - their lab, team or project - and are put back by the "
+             "author record - their lab, team or project - and are put back by the "
              "nightly sync for every author it matches, credited or not, so they "
-             "cannot be removed here. If the match itself is wrong, the roster record "
+             "cannot be removed here. If the match itself is wrong, the author record "
              "(its name variants) is what needs correcting. A tag added by hand "
              "survives every re-sync and can be removed. Only active supervisory "
              "organizations and projects may be tags.</p>"
@@ -12704,15 +12992,15 @@ def curate_panel(doi, row, authors=None, pending=None, held=None):
              "organization or project is a tag already: use that tag. A placeholder "
              "(a name with \"TBD\" in it) is left out as well, and so is a cost center "
              "with the name of an organization on the ignore list, whose people are "
-             "not on the roster. A cost center closed after it was added stays on "
+             "not in DIS's records. A cost center closed after it was added stays on "
              "the DOI, marked inactive, and can be removed. The tag keeps the name "
              "the cost center had when it was added: if the cost center is renamed, "
              "remove it and add it again.</p>"
              "<p><b>Author credits</b> are the employee IDs in <code>jrc_author</code>: "
              "what puts a paper on a person's page and in the author counts, and what "
              "decides first/last Janelia author. An author can be credited only with "
-             "evidence they are this person (a Janelia affiliation, an ORCID match or "
-             "a name match) and an employee ID on the roster. Crediting also adds the "
+             "evidence they are this person (a Janelia affiliation, an ORCiD match or "
+             "a name match) and an employee ID in DIS's records. Crediting also adds the "
              "tags the nightly sync would (their lab, default tags, project); "
              "uncrediting does not remove tags.</p>"
              "<p>Every change made here is recorded on the Processing tab.</p>"
@@ -13237,7 +13525,7 @@ def acktag_bulk():
 # doi_common.get_author_details reports it: an asserted Janelia affiliation
 # (Crossref/DataCite, Elsevier or PubMed), an ORCID iD on the paper that the
 # roster knows, or a name match. Anything else is not evidence enough to credit.
-AUTHOR_MATCHES = {'asserted': 'Janelia affiliation', 'ORCID': 'ORCID match',
+AUTHOR_MATCHES = {'asserted': 'Janelia affiliation', 'ORCID': 'ORCiD match',
                   'name': 'Name match'}
 
 
@@ -13300,7 +13588,7 @@ def _author_rows(authors, credited, lookup=None):
             who = auth.get('name') or auth.get('given') or 'unnamed author'
         why = ''
         if not eid:
-            why = 'No employee ID on the roster for this person'
+            why = 'DIS has no employee ID for this person'
         elif match not in AUTHOR_MATCHES:
             why = 'No evidence this is a Janelian (credited by hand or by an earlier match)'
         rows.append({'eid': eid, 'who': who,
@@ -13617,7 +13905,7 @@ def _save_tag(row, me, action, name, derived, suporgs, projects):
                                   "centers section.", 'warning')
         if name in derived:
             return render_warning(f"\"{name}\" comes from {', '.join(derived[name])}'s "
-                                  "roster record and would be put back by the nightly "
+                                  "author record and would be put back by the nightly "
                                   "sync, so it cannot be removed here.", 'warning')
         change = {"$pull": {"jrc_tag": {"name": name}}}
         verb, done = 'tag_removed', f"Removed tag \"{name}\"."
@@ -15140,8 +15428,8 @@ def dois_report(year=None):
     stat['ORCID'] = f"{BOLD}{cnt:,}</span> " \
                     + "distinct Janelia authors for all entries, " \
                     + f"{BOLD}{orc:,}</span> " \
-                    + f"({(orc / cnt * 100) if cnt else 0:.2f}%) with ORCIDs"
-    sheet.extend([f"Distinct Janelia authors\t{cnt}", f"Janelia authors with ORCIDs\t{orc}"])
+                    + f"({(orc / cnt * 100) if cnt else 0:.2f}%) with ORCiDs"
+    sheet.extend([f"Distinct Janelia authors\t{cnt}", f"Janelia authors with ORCiDs\t{orc}"])
     # Entries
     if 'DataCite' not in typed:
         typed['DataCite'] = 0
@@ -15333,7 +15621,7 @@ def dois_yearly(year=None):
     stat['ORCID'] = f"{BOLD}{cnt:,}</span> " \
                     + "distinct Janelia authors for all entries, " \
                     + f"{BOLD}{orc:,}</span> " \
-                    + f"({(orc / cnt * 100) if cnt else 0:.2f}%) with ORCIDs"
+                    + f"({(orc / cnt * 100) if cnt else 0:.2f}%) with ORCiDs"
     # Top journals
     journal = get_top_journals(year, tag=tag)
     cnt = 0
@@ -15799,10 +16087,10 @@ def show_uncredited_authors():
     header = ['DOI', 'Published', 'Registrar', 'Uncredited authors', 'Worker type']
     html = "<div style='font-size:0.95em; max-width:760px; margin-bottom:10px'>" \
            + f"Of <b>{scanned:,}</b> DOIs carrying a Janelia affiliation, these have an " \
-           + "author whose affiliation names Janelia, who is in the ORCID collection and " \
-           + "is not an alumnus, but whose employee ID is absent from the DOI's " \
-           + "<code>jrc_author</code>. Authors with no ORCID record at all are not listed " \
-           + "here - that is a larger, separate gap.</div>"
+           + "author whose affiliation names Janelia, who is in the DIS collection of " \
+           + "Janelians and their ORCiDs and is not an alumnus, but whose employee ID is " \
+           + "absent from the DOI's <code>jrc_author</code>. Authors who are not in that " \
+           + "collection at all are not listed here - that is a larger, separate gap.</div>"
     # Starts showing both, which is cycle_filter's own state 0, so no data-state
     # is needed: the first click gives Crossref only, then DataCite only.
     if not trows:
@@ -15811,7 +16099,7 @@ def show_uncredited_authors():
         # filter button that filters nothing reads as a broken page instead.
         return render_template('warning.html', urlroot=request.url_root,
                                title=render_warning("No uncredited authors", 'success'),
-                               message="No DOI has an author whose affiliation names Janelia, who is in the ORCID collection and not an alumnus, but who is missing from its jrc_author list.")
+                               message="No DOI has an author whose affiliation names Janelia, who is in the DIS collection of Janelians and their ORCiDs and not an alumnus, but who is missing from its jrc_author list.")
     html += "<button class=\"btn btn-outline-info\" " \
             + "onclick=\"cycle_filter(this, 'uncredited', 'registrar-crossref', " \
             + "'registrar-datacite', 'Crossref', 'DataCite', 'totalrows');\">" \
@@ -15924,11 +16212,11 @@ def show_authorship_mismatch():
 # table so the two are not read as one problem.
 NAME_MISMATCH_KINDS = (
     ('punctuation', 'Punctuation',
-     'Identical to a roster name once spacing, accents and punctuation are set '
-     'aside - a doubled space, a missing one, a curly apostrophe. The person is '
-     'on the roster under this very name.'),
+     'Identical to a name DIS holds once spacing, accents and punctuation are set '
+     'aside - a doubled space, a missing one, a curly apostrophe. DIS holds the '
+     'person under this very name.'),
     ('spelling', 'Spelling',
-     'Genuinely different from the nearest roster name. Some are typos in the '
+     'Genuinely different from the nearest name DIS holds. Some are typos in the '
      'published record, some are a shortened or alternate given name, and some '
      'will be a different person entirely.'))
 
@@ -16007,17 +16295,18 @@ ROSTER_NAME_CUTOFF = 85
 # mean departed.
 ROSTER_USER_KINDS = (
     ('current', 'Janelian', '#1c6b3a', '#ffffff',
-     'An employee on the roster who is not marked alumni.'),
+     "An employee in DIS's records who is not marked alumni."),
     ('contingent', 'Contingent', '#2e6f9e', '#ffffff',
-     'Carried on the roster as a contingent worker. Shown apart from employees '
-     'because the roster marks many of them alumni whether or not they are '
+     "Carried in DIS's records as a contingent worker. Shown apart from "
+     'employees because DIS marks many of them alumni whether or not they are '
      'still here, so the alumni flag does not say whether they have left.'),
     ('former', 'Alumni', '#c9a227', '#1a1a1a',
      'An employee marked alumni. An account here may no longer need its quota, '
      'and work deposited since they left is worth a look.'),
     ('unknown', 'Unknown', '#8b2f2f', '#ffffff',
-     'Nothing on the roster matched. Either somebody from outside Janelia, '
-     'which a shared or collaborator account legitimately is, or a roster gap.'))
+     "Nothing in DIS's records matched. Either somebody from outside Janelia, "
+     'which a shared or collaborator account legitimately is, or a gap in '
+     "DIS's records."))
 
 
 def _figshare_accounts():
@@ -16181,7 +16470,7 @@ def _classify_janelian(row):
 @restricted('datacite')
 def show_figshare_users():
     '''
-    Return figshare account holders matched against the Janelia roster
+    Return figshare account holders matched against DIS's records
     ---
     tags:
       - ORCID
@@ -16210,7 +16499,7 @@ def show_figshare_users():
         if email and email in by_email:
             idx, how = by_email[email], 'email'
         elif orcid and orcid in by_orcid:
-            idx, how = by_orcid[orcid], 'ORCID'
+            idx, how = by_orcid[orcid], 'ORCiD'
         elif name and name.lower() in by_name:
             idx, how = by_name[name.lower()], 'name'
         elif name and keys and fuzz is not None:
@@ -16234,9 +16523,9 @@ def show_figshare_users():
         [r['person']['employeeId'] for r in rows
          if r.get('person') and r['person'].get('employeeId')])
     counts = collections.Counter(r['kind'] for r in rows)
-    html = ("<p>Everyone with a janelia.figshare.com account, matched against the "
-            "roster by institutional email, then ORCID, then name. The three are "
-            "not equally strong, so each row says which one answered.</p>")
+    html = ("<p>Everyone with a janelia.figshare.com account, matched against "
+            "DIS's records by institutional email, then ORCiD, then name. The three "
+            "are not equally strong, so each row says which one answered.</p>")
     html += stat_cards([("Accounts", f"{len(rows):,}")]
                        + [(label, f"{counts.get(key, 0):,}")
                           for key, label, _, _, _ in ROSTER_USER_KINDS])
@@ -16269,10 +16558,10 @@ def show_figshare_users():
         fileoutput += f"{row['name']}\t{row['email']}\t{row['orcid']}\t{label}\t" \
                       f"{row['how']}\t{row['score'] or ''}\t{row['account']}\n"
     html += create_downloadable('figshare_users',
-                                ['Name', 'Email', 'ORCID', 'Status', 'Matched by',
+                                ['Name', 'Email', 'ORCiD', 'Status', 'Matched by',
                                  'Score', 'figshare ID'], fileoutput)
     html += render_table(['figshare name', 'Institutional email', 'Status',
-                          'Roster name', 'Matched by', 'Account', 'Also on'], trows,
+                          'Name in DIS', 'Matched by', 'Account', 'Also on'], trows,
                          css="tablesorter numbers-scroll")
     endpoint_access()
     return make_response(render_template('general.html', urlroot=request.url_root,
@@ -16322,7 +16611,7 @@ def _protocolsio_authors():
 @restricted('datacite')
 def show_protocolsio_users():
     '''
-    Return protocols.io authors matched against the Janelia roster
+    Return protocols.io authors matched against DIS's records
     ---
     tags:
       - DOI
@@ -16346,7 +16635,7 @@ def show_protocolsio_users():
     for name, entry in authors.items():
         idx, how, score, matched = None, '', None, None
         if entry['orcid'] and entry['orcid'] in by_orcid:
-            idx, how = by_orcid[entry['orcid']], 'ORCID'
+            idx, how = by_orcid[entry['orcid']], 'ORCiD'
         elif name.lower() in by_name:
             idx, how = by_name[name.lower()], 'name'
         elif keys and fuzz is not None:
@@ -16366,7 +16655,7 @@ def show_protocolsio_users():
          if r.get('person') and r['person'].get('employeeId')])
     counts = collections.Counter(r['kind'] for r in rows)
     html = ("<p>Everyone credited on a Janelia protocols.io protocol, matched against "
-            "the roster by ORCID and then by name. protocols.io publishes no list of "
+            "DIS's records by ORCiD and then by name. protocols.io publishes no list of "
             "the people at an institution, so this is drawn from the authors of the "
             "protocols we hold rather than from a roll of accounts &mdash; a protocol "
             "names its collaborators, so some of the unmatched are expected to be "
@@ -16415,9 +16704,9 @@ def show_protocolsio_users():
                       f"{row['how']}\t{row['score'] or ''}\t{len(row['dois'])}\t" \
                       f"{', '.join(row['dois'])}\n"
     html += create_downloadable('protocolsio_users',
-                                ['Name', 'ORCID', 'Status', 'Matched by', 'Score',
+                                ['Name', 'ORCiD', 'Status', 'Matched by', 'Score',
                                  'Protocols', 'DOIs'], fileoutput)
-    html += render_table(['Author', 'Status', 'Roster name', 'Matched by',
+    html += render_table(['Author', 'Status', 'Name in DIS', 'Matched by',
                           'Protocols', 'Examples', 'Also on'], trows,
                          css="tablesorter numbers-scroll")
     endpoint_access()
@@ -16547,7 +16836,7 @@ def _depositor_report(platform, prefix, route, depositor_label):
     for name, entry in authors.items():
         idx, how, score, matched = None, '', None, None
         if entry['orcid'] and entry['orcid'] in by_orcid:
-            idx, how = by_orcid[entry['orcid']], 'ORCID'
+            idx, how = by_orcid[entry['orcid']], 'ORCiD'
         elif name.lower() in by_name:
             idx, how = by_name[name.lower()], 'name'
         elif keys and fuzz is not None:
@@ -16587,10 +16876,10 @@ def _depositor_report(platform, prefix, route, depositor_label):
          if r.get('person') and r['person'].get('employeeId')])
     counts = collections.Counter(r['kind'] for r in rows)
     html = (f"<p>Everyone credited on a Janelia {escape(platform)} deposit, matched "
-            "against the roster by ORCID and then by name. "
+            "against DIS's records by ORCiD and then by name. "
             f"{escape(platform)} publishes no list of the people at an institution, so "
             "this is drawn from the depositors of the records we hold.</p>"
-            "<p>Shown by default: everybody the roster recognises, plus anyone whose "
+            "<p>Shown by default: everybody DIS recognizes, plus anyone whose "
             "affiliation says Janelia. A deposit carries its whole author list, most of "
             "whom are collaborators elsewhere, so the other view is a good deal "
             "longer.</p>")
@@ -16652,9 +16941,9 @@ def _depositor_report(platform, prefix, route, depositor_label):
                       f"{row['how']}\t{row['score'] or ''}\t{aff}\t{len(row['dois'])}\t" \
                       f"{', '.join(row['dois'])}\n"
     html += create_downloadable(route.lstrip('/'),
-                                ['Name', 'ORCID', 'Status', 'Matched by', 'Score',
+                                ['Name', 'ORCiD', 'Status', 'Matched by', 'Score',
                                  'Affiliation', 'Deposits', 'DOIs'], fileoutput)
-    html += render_table([depositor_label, 'Status', 'Roster name', 'Matched by',
+    html += render_table([depositor_label, 'Status', 'Name in DIS', 'Matched by',
                           'Affiliation', 'Deposits', 'Examples', 'Also on'], trows,
                          css="tablesorter numbers-scroll")
     endpoint_access()
@@ -16724,7 +17013,7 @@ def show_dryad_dois(year='All'):
 @restricted('datacite')
 def show_dryad_users():
     '''
-    Return Dryad depositors matched against the Janelia roster
+    Return Dryad depositors matched against DIS's records
     ---
     tags:
       - DOI
@@ -16741,7 +17030,7 @@ def show_dryad_users():
 @restricted('datacite')
 def show_zenodo_users():
     '''
-    Return Zenodo depositors matched against the Janelia roster
+    Return Zenodo depositors matched against DIS's records
     ---
     tags:
       - DOI
@@ -16757,7 +17046,7 @@ def show_zenodo_users():
 @app.route('/orcid_mismatch')
 def show_orcid_mismatch():
     '''
-    Return authors whose deposited ORCID belongs to a different person
+    Return authors whose deposited ORCiD belongs to a different person
     ---
     tags:
       - ORCID
@@ -16807,20 +17096,20 @@ def show_orcid_mismatch():
                              'score': score_of(deposited, entry['display']),
                              'title': DL.get_title(rec) or ''})
     except Exception as err:
-        return render_error("Could not compare ORCIDs to names", err)
+        return render_error("Could not compare ORCiDs to names", err)
     rows.sort(key=lambda r: (r['score'], r['doi']))
-    html = ("<p>An author entry carries an ORCID that belongs to somebody else on the "
-            "roster, so the credit lands on the wrong Janelian. This is the publisher's "
-            "metadata, not our matching: the ORCID is an exact key, and these are the "
+    html = ("<p>An author entry carries an ORCiD that DIS holds for somebody else, so "
+            "the credit lands on the wrong Janelian. This is the publisher's "
+            "metadata, not our matching: the ORCiD is an exact key, and these are the "
             "entries where it names a person sharing no part of the deposited name.</p>"
             "<p>Because the error is in the deposit, removing the credit does not make "
-            "it stay removed &mdash; <code>update_dois.py</code> re-reads the same ORCID "
+            "it stay removed &mdash; <code>update_dois.py</code> re-reads the same ORCiD "
             "and credits the same wrong person the next time the record refreshes. The "
             "fix is a correction from the publisher.</p>")
     if not rows:
         html += "<p>No mismatches found.</p>"
         return make_response(render_template('general.html', urlroot=request.url_root,
-                                             title="ORCID/name mismatches", html=html,
+                                             title="ORCiD/name mismatches", html=html,
                                              navbar=generate_navbar('Authorship')))
     trows = []
     fileoutput = ""
@@ -16841,20 +17130,20 @@ def show_orcid_mismatch():
                         ("People wrongly credited",
                          f"{len({r['roster']['display'] for r in rows}):,}")])
     html += create_downloadable('orcid_mismatch',
-                                ['DOI', 'Deposited name', 'ORCID', 'ORCID belongs to', 'Score'],
+                                ['DOI', 'Deposited name', 'ORCiD', 'ORCiD belongs to', 'Score'],
                                 fileoutput)
-    html += render_table(['DOI', 'Deposited name', 'ORCID', 'ORCID belongs to',
+    html += render_table(['DOI', 'Deposited name', 'ORCiD', 'ORCiD belongs to',
                           'Similarity', 'Title'], trows)
     endpoint_access()
     return make_response(render_template('general.html', urlroot=request.url_root,
-                                         title="ORCID/name mismatches", html=html,
+                                         title="ORCiD/name mismatches", html=html,
                                          navbar=generate_navbar('Authorship')))
 
 
 @app.route('/dois_name_mismatch')
 def show_name_mismatch():
     '''
-    Return author names that nearly, but not exactly, match the ORCID roster
+    Return author names that nearly, but not exactly, match a name DIS holds
     ---
     tags:
       - DOI
@@ -16905,12 +17194,12 @@ def show_name_mismatch():
                       + f"{len(dois)}\t{', '.join(dois)}\n"
     # Registrar goes after Similarity: the sortlist below addresses Similarity by
     # index, so inserting ahead of it would silently sort the wrong column.
-    header = ['Name on the paper', 'Nearest roster name', 'Alum', 'Similarity',
+    header = ['Name on the paper', 'Nearest name DIS holds', 'Alum', 'Similarity',
               'Registrar', 'DOIs', 'Examples']
     counts = collections.Counter(r['kind'] for r in rows)
     html = "<div style='font-size:0.95em; max-width:820px; margin-bottom:10px'>" \
-           + "An author is credited only when their name resolves against the ORCID " \
-           + "roster, so a name the publisher rendered differently leaves work " \
+           + "An author is credited only when their name matches a name DIS holds, so " \
+           + "a name the publisher rendered differently leaves work " \
            + "uncredited. Case and accents are handled by the matcher itself and are " \
            + "not listed here.<ul style='margin-top:6px'>"
     for kind, label, blurb in NAME_MISMATCH_KINDS:
@@ -16922,7 +17211,7 @@ def show_name_mismatch():
         # filter button that filters nothing reads as a broken page instead.
         return render_template('warning.html', urlroot=request.url_root,
                                title=render_warning("No name mismatches", 'success'),
-                               message="Every author name on a Janelia DOI either matches the ORCID roster or is too different from it to be a near miss.")
+                               message="Every author name on a Janelia DOI either matches a name DIS holds or is too different from one to be a near miss.")
     html += "<button class=\"btn btn-outline-info\" " \
             + "onclick=\"cycle_filter(this, 'namemismatch', 'kind-punctuation', " \
             + "'kind-spelling', 'Punctuation', 'Spelling', 'totalrows');\">" \
@@ -21585,12 +21874,12 @@ def dois_coauthors():
                 row = DL.single_orcid_lookup(oid, DB['dis'].orcid, lookup_by=lookup)
             orc.append(row)
         except Exception as err:
-            return render_error("Could not get ORCID data for " + oid, err)
+            return render_error("Could not look up " + oid, err)
         if not row:
             return render_template('error.html', urlroot=request.url_root,
-                                   title=render_warning("ORCID record not found for " \
-                                                        + oid),
-                                   message="ORCID record not found")
+                                   title=render_warning("No author found for " + oid),
+                                   message="No author matches that name, ORCiD or "
+                                           "employee ID.")
     payload = [{"$match": {"jrc_author": orc[0]['employeeId']}},
                {"$match": {"jrc_author": orc[1]['employeeId']}}
               ]
@@ -25334,24 +25623,24 @@ def show_oid_ui(oid, show='full'):
     try:
         data = JRC.call_orcid(oid)
     except Exception as err:
-        return render_error("Could not retrieve ORCID ID", err)
+        return render_error("Could not retrieve ORCiD", err)
     if 'person' not in data:
         if 'user-message' not in data:
             data['user-message'] = f"Could not find {oid} in orcid collection"
         return render_template('warning.html', urlroot=request.url_root,
-                               title=render_warning(f"Could not find ORCID ID {oid}", 'warning'),
+                               title=render_warning(f"Could not find ORCiD {oid}", 'warning'),
                                message=data['user-message'])
     try:
         orciddata, dois, full_name = get_orcid_from_db(oid, use_eid=bool('userIdO365' in oid),
                                                        show=show)
     except CustomException as err:
         return render_template('error.html', urlroot=request.url_root,
-                                title=render_warning(f"Could not find ORCID ID {oid}", 'error'),
+                                title=render_warning(f"Could not find ORCiD {oid}", 'error'),
                                 message=error_message(err))
     if not orciddata:
         return render_template('warning.html', urlroot=request.url_root,
-                               title=render_warning(f"Could not find ORCID ID {oid}", 'warning'),
-                               message="Could not find any information for this ORCID ID")
+                               title=render_warning(f"Could not find ORCiD {oid}", 'warning'),
+                               message="Could not find any information for this ORCiD")
     extra = ''
     if data.get('activities-summary', {}).get('works', {}).get('group'):
         extra = add_orcid_works(data, dois)
@@ -25380,8 +25669,8 @@ def show_user_ui(eid, show='full'):
     if not orciddata:
         return render_template('warning.html', urlroot=request.url_root,
                                title=render_warning(f"Could not find {eid}", 'warning'),
-                               message="No roster record matches that ORCID iD or HHMI "
-                                       "username. This page takes an ORCID iD "
+                               message="No author record matches that ORCiD or HHMI "
+                                       "username. This page takes an ORCiD "
                                        "(0000-0000-0000-0000) or an address such as "
                                        "someone@hhmi.org - an employee number will not "
                                        "find anybody.")
@@ -25474,7 +25763,7 @@ def my_papers_body(orc, show, year='All'):
     # Identity block: what we matched on, and when you were here. No employee ID -
     # it is sensitive and this page is no harder to reach than any other.
     ident = "<table class='borderless'>" \
-            + f"<tr><td>ORCID:</td><td><a href='{ORCID}{escape(oid)}'>{escape(oid)}</a>" \
+            + f"<tr><td>ORCiD:</td><td><a href='{ORCID}{escape(oid)}'>{escape(oid)}</a>" \
             + "</td></tr>"
     tenure = janelia_tenure(orc)
     if tenure:
@@ -25511,8 +25800,8 @@ def my_papers_body(orc, show, year='All'):
     <p>A green checkmark (<i class='fa-solid fa-circle-check' style='color: lime'></i>) means
     we have established that you contributed to that publication while you were at Janelia -
     that is the credit Janelia reports on. Everything else on this list is something we found
-    under your ORCID or your name, but could not tie to your Janelia employment, usually
-    because affiliation or ORCID information was never sent to Crossref or DataCite. Missing
+    under your ORCiD or your name, but could not tie to your Janelia employment, usually
+    because affiliation or ORCiD information was never sent to Crossref or DataCite. Missing
     checkmarks are common for work published before or after your time here.</p>
     <p>"In the deposit" says what the publisher sent to Crossref or DataCite about you
     on that paper - nothing more. The values, strongest first, are {evidence_legend()}.
@@ -25567,7 +25856,7 @@ def author_evidence(pid, doi):
         return jsonify({"error": "Unknown person or DOI"}), 404
     orc = merge_roster_records(recs)
     if not orc:
-        return jsonify({"error": "More than one person is on this ORCID"}), 409
+        return jsonify({"error": "More than one person is on this ORCiD"}), 409
     try:
         authors = DL.get_author_details(row, DB['dis'].orcid)
     except Exception as err:
@@ -25620,8 +25909,8 @@ def show_my_papers(show='full'):
         return render_error("Could not search the orcid collection", err)
     if not recs:
         return render_template('warning.html', urlroot=request.url_root,
-                               title=render_warning(f"Could not find ORCID {oid}", 'warning'),
-                               message="This page is looked up by ORCID. If yours is missing "
+                               title=render_warning(f"Could not find ORCiD {oid}", 'warning'),
+                               message="This page is looked up by ORCiD. If yours is missing "
                                        + f"or wrong, email the Library at {LIBRARY}.")
     orc = merge_roster_records(recs)
     if not orc:
@@ -25631,9 +25920,9 @@ def show_my_papers(show='full'):
                       + (f"&ndash; <a href='/userui/{escape(r['userIdO365'])}'>their page</a>"
                          if r.get('userIdO365') else '') + "</li>" for r in recs)
         return render_template('warning.html', urlroot=request.url_root,
-                               title=render_warning(f"More than one person is on ORCID {oid}",
+                               title=render_warning(f"More than one person is on ORCiD {oid}",
                                                     'warning'),
-                               message=safe(f"Our records put these people on that ORCID:<ul>{who}"
+                               message=safe(f"Our records put these people on that ORCiD:<ul>{who}"
                                        + "</ul>That is a mistake on our side, and we cannot "
                                        + "tell which one of them asked for this page. Please "
                                        + f"email the Library at {escape(LIBRARY)} so we can fix it."))
@@ -25664,7 +25953,7 @@ def show_unvaluser_ui(iid):
                                        + "collection ID")
     endpoint_access()
     return make_response(render_template('general.html', urlroot=request.url_root,
-                                         title="User has no ORCID or employee ID",
+                                         title="User has no ORCiD or employee ID",
                                          html=orciddata, navbar=generate_navbar('Authorship')))
 
 
@@ -25745,7 +26034,7 @@ def show_hires(startdate, stopdate):
             row['affiliations'] = sorted(list(row['affiliations']))
         trows.append([row['hireDate'], safe(who), row['orcid'],
                       ', '.join(row['affiliations'])])
-    html = render_table(['Hire Date', 'Name', 'ORCID', 'Affiliations'], trows,
+    html = render_table(['Hire Date', 'Name', 'ORCiD', 'Affiliations'], trows,
                         table_id='hires', css='tablesorter standard-scroll')
     endpoint_access()
     return make_response(render_template('general.html', urlroot=request.url_root,
@@ -25791,28 +26080,28 @@ def orcid_entry():
     html = '<table id="types" class="tablesorter standard-scroll"><tbody>'
     html += f"<tr><td>Entries in collection</td><td>{total:,}</td></tr>"
     html += f"<tr><td>Current Janelians</td><td>{cntj:,} ({cntj/total*100:.2f}%)</td></tr>"
-    html += "<tr><td>&nbsp;&nbsp;Janelians with ORCID and employee ID</td>" \
+    html += "<tr><td>&nbsp;&nbsp;Janelians with ORCiD and employee ID</td>" \
             + f"<td>&nbsp;&nbsp;{cntb:,} ({cntb/cntj*100:.2f}%)</td></tr>"
-    data['Janelians with ORCID and employee ID'] = cntb
-    html += f"<tr><td>&nbsp;&nbsp;Janelians with ORCID only</td><td>&nbsp;&nbsp;{cnto:,}" \
+    data['Janelians with ORCiD and employee ID'] = cntb
+    html += f"<tr><td>&nbsp;&nbsp;Janelians with ORCiD only</td><td>&nbsp;&nbsp;{cnto:,}" \
             + f" ({cnto/cntj*100:.2f}%)</td></tr>"
-    data['Janelians with ORCID only'] = cnto
+    data['Janelians with ORCiD only'] = cnto
     html += f"<tr><td>&nbsp;&nbsp;Janelians with employee ID only</td><td>&nbsp;&nbsp;{cnte:,}" \
             + f" ({cnte/cntj*100:.2f}%)</td></tr>"
     data['Janelians with employee ID only'] = cnte
     html += f"<tr><td>Janelians without affiliations/groups</td><td>{cntf:,}</td></tr>"
     html += f"<tr><td>Former employees</td><td>{cnta:,} ({cnta/total*100:.2f}%)</td></tr>"
     data['Former employees'] = cnta
-    html += "<tr><td>&nbsp;&nbsp;Former employees with ORCID and employee ID</td>" \
+    html += "<tr><td>&nbsp;&nbsp;Former employees with ORCiD and employee ID</td>" \
             + f"<td>&nbsp;&nbsp;{cntaok:,} ({cntaok/cnta*100:.2f}%)</td></tr>"
-    html += "<tr><td>&nbsp;&nbsp;Former employees with ORCID only</td>" \
+    html += "<tr><td>&nbsp;&nbsp;Former employees with ORCiD only</td>" \
             + f"<td>&nbsp;&nbsp;{cntane:,} ({cntane/cnta*100:.2f}%)</td></tr>"
     html += "<tr><td>&nbsp;&nbsp;Former employees with employee ID only</td>" \
             + f"<td>&nbsp;&nbsp;{cntano:,} ({cntano/cnta*100:.2f}%)</td></tr>"
-    html += f"<tr><td>&nbsp;&nbsp;No ORCID or employee ID</td><td>&nbsp;&nbsp;{cntax:,} " \
+    html += f"<tr><td>&nbsp;&nbsp;No ORCiD or employee ID</td><td>&nbsp;&nbsp;{cntax:,} " \
             + f"({cntax/cnta*100:.2f}%)</td></tr>"
     html += '</tbody></table>'
-    chartscript, chartdiv = DP.pie_chart(data, "ORCID entries", "type", height=500, width=600,
+    chartscript, chartdiv = DP.pie_chart(data, "ORCiD coverage", "type", height=500, width=600,
                                          colors=DP.TYPE_PALETTE, location="top_right")
     # Notifications
     if cnte:
@@ -25839,11 +26128,11 @@ def orcid_entry():
                 noorc += f"<a href='/userui/{row['userIdO365']}'>{name} {dois}</a><br>"
                 cnt += 1
         noorc += "</p>"
-        html += f"<h5>Published authors with no ORCID ({cnt:,})</h5>" \
+        html += f"<h5>Published authors with no ORCiD ({cnt:,})</h5>" \
                 + f"<p style='line-height:1.1'>{noorc}"
     endpoint_access()
     return make_response(render_template('bokeh.html', urlroot=request.url_root,
-                                         title="ORCID entries", html=html,
+                                         title="ORCiD coverage", html=html,
                                          chartscript=chartscript, chartdiv=chartdiv,
                                          navbar=generate_navbar('Authorship')))
 
@@ -25866,13 +26155,13 @@ def orcid_duplicates():
         for row in rowsobj:
             rows.append(row)
         if rows:
-            collabel = 'ORCIDs' if check == 'employeeId' else 'User IDs'
+            collabel = 'ORCiDs' if check == 'employeeId' else 'User IDs'
             trows = []
             for row in rows:
                 try:
                     recs = DB['dis'].orcid.find({"employeeId": row['_id']})
                 except Exception as err:
-                    return render_error("Could not get ORCID data for " + row['_id'], err)
+                    return render_error("Could not get the ORCiDs for " + row['_id'], err)
                 names = []
                 other = []
                 for rec in recs:
@@ -25886,7 +26175,7 @@ def orcid_duplicates():
             html = "<p>No duplicates found</p>"
     endpoint_access()
     return make_response(render_template('general.html', urlroot=request.url_root,
-                                         title="Authors with multiple ORCIDs", html=html,
+                                         title="Authors with multiple ORCiDs", html=html,
                                          navbar=generate_navbar('System')))
 
 
@@ -26440,13 +26729,14 @@ def orcid_bulk_search():
     ''' Show ORCID search input
     '''
     top = '''
-    This will allow you to bulk search the author database for author names. Input
+    This will allow you to look up many authors at once by name. For each one found, you get
+    the ORCiD DIS has on record (or the user ID, if there is none) and their works. Input
     is an Excel spreadsheet with two columns: "Given name" and "Family name". After hitting
     the "Bulk search" button, the spreadsheet will be uploaded and the results will be displayed.
     '''
     bottom = ''
     return make_response(render_template('upload.html', urlroot=request.url_root,
-                                         title="ORCID bulk search", top=top, bottom=bottom,
+                                         title="ORCiD bulk search", top=top, bottom=bottom,
                                          navbar=generate_navbar('Authorship')))
 
 
@@ -26487,7 +26777,7 @@ def orcid_run_bulk_search():
                                 {"given": {"$regex": row[given].strip(), "$options" : "i"}}]}
             orc = DB['dis'].orcid.find_one(payload)
         except Exception as err:
-            return render_error("Could not find ORCID record for " \
+            return render_error("Could not look up the ORCiD for " \
                                 + f"{row[given]} {row[family]}", err)
         res = "<span style='color:red'>Not found</span>"
         if orc:
@@ -26504,14 +26794,14 @@ def orcid_run_bulk_search():
         trows.append([row[given], row[family], safe(res), cnt])
     pre = ""
     if outrow:
-        header = ['Given name', 'Family name', 'In database', 'User ID', 'ORCID', 'DOI',
+        header = ['Given name', 'Family name', 'In database', 'User ID', 'ORCiD', 'DOI',
                   'Publication', 'Type', 'Subtype', 'First author', 'Last author', 'Published',
                   'Journal', 'Title', 'Authors']
         pre = create_downloadable('dois', header, "\n".join(outrow)) + "<br><br>"
-    html += render_table(['Given name', 'Family name', 'ORCID/user ID', 'Works'], trows,
+    html += render_table(['Given name', 'Family name', 'ORCiD/user ID', 'Works'], trows,
                         table_id='bulk', css='tablesorter numberlast-scroll')
     return make_response(render_template('general.html', urlroot=request.url_root,
-                                         title="ORCID bulk search", html=pre+html,
+                                         title="ORCiD bulk search", html=pre+html,
                                          navbar=generate_navbar('Authorship')))
 
 CFF_ORCID_PATTERN = r"(https?://orcid\.org/)?[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9Xx]"
@@ -26692,7 +26982,7 @@ def cff_selection_html(state):
         rows.append([order, box, person['login'], name,
                      cell(f"{person['contributions']:,}", sort=person['contributions'],
                           align='right'), orcid, aff, person.get('note') or ''])
-    table = render_table(['Order', 'Author', 'GitHub login', 'Name', 'Commits', 'ORCID',
+    table = render_table(['Order', 'Author', 'GitHub login', 'Name', 'Commits', 'ORCiD',
                           'Current affiliation', 'Note'], rows, table_id='cffpeople',
                          css='standard-scroll')
     details = ("<div style='display:flex; gap:24px; flex-wrap:wrap; margin:12px 0'>"
@@ -26721,7 +27011,7 @@ def cff_selection_html(state):
                     f"target='_blank' rel='noopener noreferrer'>{escape(found['doi'])}</a> "
                     f"({covers}{latest})</label></div>")
     extra = ("<div style='margin:14px 0'><label for='cff_extra' style='display:block'>Add "
-             "authors with no commits (one per line: <code>Given Family | ORCID | "
+             "authors with no commits (one per line: <code>Given Family | ORCiD | "
              "affiliation</code>, the last two optional)</label><textarea class='form-control' "
              "id='cff_extra' name='extra' rows='3' style='max-width:720px' "
              "placeholder='Ann Lee | 0000-0002-1825-0097 | Example University'></textarea></div>")
@@ -26734,8 +27024,8 @@ def cff_selection_html(state):
     return (f"<h4>{escape(state['repo'])}</h4>{cff_budget_html(state)}"
             f"{cff_warnings_html(state['warnings'], '{n} to check before you build the file')}"
             "<div style='font-size:0.9em; color:#a8c4e0; max-width:760px; margin-bottom:10px'>"
-            "Uncheck anyone who should not be listed as an author, correct names and ORCID "
-            "iDs, and use the arrows to set the order. For a former Janelia employee, choose "
+            "Uncheck anyone who should not be listed as an author, correct names and ORCiDs, "
+            "and use the arrows to set the order. For a former Janelia employee, choose "
             "whether their affiliation is still Janelia.</div>"
             "<form method='post' action='/cff' id='cff_select_form' class='cff-form'>"
             f"{hidden}{details}{table}"
@@ -27163,15 +27453,15 @@ def cff_whonew_html(found, loaded):
                 f"{'is' if len(found['new']) == 1 else 'are'}")
     html = callout(f"{lead}{said} not among the file's authors", 'warning', items) + budget
     if found.get('failures'):
-        html += ("<div style='font-size:0.85em; color:goldenrod; margin:6px 0'>The DIS roster "
-                 f"could not be consulted for {int(found['failures'])} contributor(s); their "
-                 "ORCID and affiliation come from GitHub only.</div>")
+        html += ("<div style='font-size:0.85em; color:goldenrod; margin:6px 0'>DIS could not "
+                 f"be consulted for {int(found['failures'])} contributor(s); their ORCiD and "
+                 "affiliation come from GitHub only.</div>")
     if found['snippet']:
         html += ("<div style='font-size:0.9em; color:#a8c4e0; max-width:720px; margin:6px 0'>"
                  "Whether they are authors is your judgment, not the tool's. To add any of "
                  "them, paste their lines at the end of the <code>authors</code> list in the "
                  "box below, then click Update: the result is checked as usual. Names are "
-                 "matched by ORCID iD, GitHub login and name, so someone listed under a very "
+                 "matched by ORCiD, GitHub login and name, so someone listed under a very "
                  "different name can appear here although they are in the file.</div>"
                  "<div style='margin:6px 0'><button type='button' "
                  "class='btn btn-secondary btn-sm' onclick=\"navigator.clipboard.writeText("
@@ -27608,8 +27898,8 @@ def cff_main_html(values=None):
                 f"<div style='{CFF_HINT}; margin-bottom:10px'>Built from the repository's "
                 "metadata and contributors. You choose the authors on the next page: whether "
                 "someone is an author is your judgment, not the tool's.</div>"
-                + cff_field(values, 'Affiliation for every person (blank: DIS roster, then '
-                            'GitHub profile)', 'affiliation', '', '520px')
+                + cff_field(values, 'Affiliation for every person (blank: DIS, then GitHub '
+                            'profile)', 'affiliation', '', '520px')
                 + cff_field(values, 'A paper to cite with the software (optional DOI; becomes '
                             'preferred-citation)', 'cite_doi', '10.1234/example', '520px')
                 + cff_tick(values, 'Include public profile email addresses', 'emails')
@@ -27650,8 +27940,8 @@ def cff_main_html(values=None):
     intro = ("<div style='font-size:0.9em; color:#a8c4e0; max-width:720px; margin-bottom:14px'>"
              "Builds a CITATION.cff from a GitHub repository's metadata and contributors, or "
              "sets the version, release date and DOI in the one the repository already has. "
-             "ORCID iDs come from each contributor's GitHub profile and the DIS author roster, "
-             "which also supplies the Janelia affiliation.</div>")
+             "ORCiDs come from each contributor's GitHub profile and from DIS, which also "
+             "supplies the Janelia affiliation.</div>")
     return intro + form
 
 
@@ -27817,7 +28107,7 @@ def cff_builder():
                   cell(f"{row['contributions']:,}", sort=row['contributions'], align='right'),
                   row['became'], row['orcid'], row['affiliation'], row['note']]
                  for row in result['table']]
-        table = render_table(['GitHub login', 'Name', 'Commits', 'Became', 'ORCID', 'Affiliation',
+        table = render_table(['GitHub login', 'Name', 'Commits', 'Became', 'ORCiD', 'Affiliation',
                               'Note'], trows, table_id='cfftable',
                              css='tablesorter standard-scroll')
         built = 'The file was built, with {n} to check'
@@ -28205,14 +28495,14 @@ def bib_person():
     oid = (current_user() or {}).get('orcid')
     recs = list(DB['dis'].orcid.find({"orcid": oid})) if oid else []
     if not recs:
-        return None, callout("We have no author record for the ORCID iD you are signed in "
+        return None, callout("We have no author record for the ORCiD you are signed in "
                              "with, and this page finds your works by it. If that looks "
                              f"wrong, email the Library at {LIBRARY}.", 'warning')
     orc = merge_roster_records(recs)
     if not orc:
         # More than one person is on this ORCID. A guess could hand someone another
         # person's works as their own bibliography.
-        return None, callout("Our records put more than one person on your ORCID iD, so "
+        return None, callout("Our records put more than one person on your ORCiD, so "
                              "this page cannot tell whose works to list. That is a mistake "
                              f"on our side: please email the Library at {LIBRARY} so we "
                              "can fix it.")
@@ -28653,7 +28943,7 @@ def bib_result_html(entries, values, on_file, chosen, skipped=0, from_orcid=0, f
             f"<div style='{CFF_HINT}; max-width:900px; margin-bottom:12px'>Copy keeps the "
             "italics when you paste into a document. Download saves the list as plain "
             "text. These are the works on <a href='/mypapers'>My publications</a>, found "
-            "by your ORCID iD, your employee record or your name: read the list through "
+            "by your ORCiD, your employee record or your name: read the list through "
             "before you use it, because a work found by name alone can be a namesake's."
             + (" A work with the ORCID mark beside it is from your ORCID record and is "
                "not held by DIS: the mark opens it at doi.org." if marked else '')
@@ -30180,9 +30470,9 @@ def janelia_affiliations():
 @app.route('/affiliations')
 def orcid_affiliations():
     '''
-    Show ORCID affiliations with author counts
+    Show author affiliations with author and ORCiD counts
     Browsers (Accept: text/html) get the HTML page; other clients get one row per
-    affiliation - author count, how many have an ORCID iD, the ORCID percentage, and
+    affiliation - author count, how many have an ORCiD, the ORCiD percentage, and
     the supervisory-org status - as JSON.
     ---
     tags:
@@ -30290,13 +30580,13 @@ def orcid_affiliations():
     cards = stat_cards([("Affiliations", f"{count:,}"),
                         ("Active SupOrgs", f"{active:,}"),
                         ("Authors", f"{total_authors:,}"),
-                        ("Authors with ORCID", f"{total_orcid:,}"),
-                        ("Overall ORCID %", oa_perc)],
+                        ("Authors with ORCiD", f"{total_orcid:,}"),
+                        ("Overall ORCiD %", oa_perc)],
                        div_id='orcid-tag-stats')
     html = cards \
            + "<button class=\"btn btn-outline-warning\" " \
            + "onclick=\"$('.other').toggle();\">Filter for active SupOrgs</button>"
-    html += render_table(['Affiliation', 'SupOrg', 'Authors', 'ORCID %'], trows,
+    html += render_table(['Affiliation', 'SupOrg', 'Authors', 'ORCiD %'], trows,
                          table_id='types', css='tablesorter numbers-scroll',
                          row_classes=row_classes)
     endpoint_access()
@@ -30705,9 +30995,9 @@ def show_projects(option=None):
 @app.route('/tag/<path:aff>')
 def orcid_affiliation(aff, year='All'):
     '''
-    Show ORCID tag (affiliation or project) information
+    Show tag (affiliation or project) information
     Browsers (Accept: text/html) get the HTML page; other clients get the matching
-    ORCID records as JSON (_id and employeeId omitted), split into current/previous
+    author records as JSON (_id and employeeId omitted), split into current/previous
     affiliations where the People system can resolve them.
     ---
     tags:
@@ -30729,7 +31019,7 @@ def orcid_affiliation(aff, year='All'):
         description: Publishing year to filter on. Use the /tag/{aff} form (no year) for All.
     responses:
       '200':
-        description: HTML page (browser) or matching ORCID records as JSON
+        description: HTML page (browser) or matching author records as JSON
         content:
           application/json:
             schema:
@@ -32028,15 +32318,15 @@ def _affiliation_pills(affiliations):
 @app.route('/labs')
 def show_labs():
     '''
-    Show group owners (labs) from ORCID
-    Browsers (Accept: text/html) get the HTML table; other clients get the ORCID
+    Show group owners (labs)
+    Browsers (Accept: text/html) get the HTML table; other clients get the author
     records that have a group (lab) as JSON (_id and employeeId omitted).
     ---
     tags:
       - ORCID
     responses:
       '200':
-        description: HTML page (browser) or lab-owner ORCID records as JSON
+        description: HTML page (browser) or lab-owner author records as JSON
         content:
           application/json:
             schema:
@@ -32126,7 +32416,7 @@ def show_labs():
     except Exception:
         lab_dois = 0
     cards = stat_cards([("Labs", f"{len(labs):,}"),
-                        ("With ORCID iD", f"{orcid_count:,}"),
+                        ("With ORCiD", f"{orcid_count:,}"),
                         ("Former", f"{former_count:,}"),
                         ("Lab DOIs", f"{lab_dois:,}")])
     controls = ("<div style='margin-bottom: 12px;'>"

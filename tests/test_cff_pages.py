@@ -763,7 +763,7 @@ def test_build_goes_back_to_step_two_for_what_is_missing(site, state):
     page = site.build(state, ('use', 'vee'))
     assert 'Choose an affiliation for Virginia Scarlett' in page and 'cff_select_form' in page
     page = site.build(state, ('use', 'rob'), orcid_rob='garbage')
-    assert 'is not an ORCID iD' in page and 'cff_select_form' in page
+    assert 'is not an ORCiD' in page and 'cff_select_form' in page
 
 
 def test_build_adds_a_typed_author_at_the_end(site, state):

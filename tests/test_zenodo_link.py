@@ -26,7 +26,7 @@ OTHER = '0000-0000-0000-0002'
 # The address as Zenodo's search page was opened with it when this was written.
 SEARCH = ('https://zenodo.org/search?q=metadata.creators.person_or_org.identifiers.identifier'
           '%3A%220000-0002-1825-0097%22')
-LINK_TIP = 'link searches Zenodo for their ORCID iD'
+LINK_TIP = 'link searches Zenodo for their ORCiD'
 ASKS_ABOUT_IDS = 'creators.nameIdentifiers.nameIdentifier'
 
 

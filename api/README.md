@@ -24,6 +24,16 @@ Start the development server:
 
     my_venv/bin/python3 dis_responder.py
 
+That serves plain HTTP, which is enough for pages that need no sign-in. To run
+the checkout the way production does - gunicorn over HTTPS, signing in through
+orcid.org - use the launcher instead:
+
+    DIS_VENV=my_venv ./run_local.sh
+
+It looks for the virtual environment in `./venv` unless `DIS_VENV` says
+otherwise. Its header lists the one-time setup, and
+`utility/bin/RESTRICTED_PAGES.md` ("Running it locally") explains it.
+
 ### Running on production
 
 dis.int.janelia.org is the production server for both the MongoDB database and the UI/API. First, you'll need to access that server:

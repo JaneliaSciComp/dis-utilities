@@ -122,7 +122,7 @@ $(document).on('keypress', 'input', function(e) {
   }
   function find_oid() {
     if (!$('#oid').val()) {
-      alert("You must enter an ORCID");
+      alert("You must enter an ORCiD");
       return;
     }
     url = "/orcidui/" + encodeURIComponent($("#oid").val());
@@ -228,7 +228,7 @@ onload="tableInitialize();"
 <br>
 <div class="flexcontainer">
   <div class="flexitem">
-  <span class="form-control-lg">Find an ORCID:</span>
+  <span class="form-control-lg">Find an ORCiD:</span>
   </div>
   <div class="flexitem">
     <input type="text" class="form-control form-control-lg" id="oid">

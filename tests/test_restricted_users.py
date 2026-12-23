@@ -139,6 +139,65 @@ def test_the_rule_is_written_the_same_way_in_both_places():
     assert pattern.search(app), "the application's access rule no longer matches the tool's"
 
 
+# --- a record is not always a credential -----------------------------------
+#
+# The application keeps its record of sign-ins in user_auth, and a sign-in
+# through orcid.org creates a document for somebody who was never issued a
+# password. The tool has to tell those from credentials.
+
+class _Auth:
+    ''' Enough of the user_auth collection for add_user. '''
+
+    def __init__(self, doc=None):
+        self.doc = doc
+        self.writes = []
+
+    def find_one(self, _query):
+        return self.doc
+
+    def update_one(self, query, update, upsert=False):
+        self.writes.append((query, update, upsert))
+
+
+def _add(monkeypatch, existing, force=False):
+    from types import SimpleNamespace
+    auth = _Auth(existing)
+    monkeypatch.setattr(MRU, 'DB', {'dis': {MRU.COLLECTION: auth}})
+    monkeypatch.setattr(MRU, 'ARG', SimpleNamespace(ORCID='0000-0002-1825-0097',
+                                                    FORCE=force, WRITE=True))
+    monkeypatch.setattr(MRU, 'person_for', lambda orcid: {'orcid': orcid, 'given': ['Ada'],
+                                                         'family': ['Lovelace']})
+    monkeypatch.setattr(MRU, 'ask_password', lambda name: 'a long enough password')
+
+    def stop(msg=None):
+        raise SystemExit(str(msg))
+    monkeypatch.setattr(MRU, 'terminate_program', stop)
+    MRU.add_user()
+    return auth
+
+
+def test_a_record_left_by_an_orcid_sign_in_can_be_given_a_password_without_force(monkeypatch):
+    ''' It has no password, so there is nothing to overwrite. --force is for
+        changing one, and demanding it here said "already has a password" of
+        somebody who had none. '''
+    from datetime import datetime
+    made = datetime(2026, 12, 22)
+    auth = _add(monkeypatch, {'orcid': '0000-0002-1825-0097', 'created': made,
+                              'last_login': made})
+    (query, update, upsert), = auth.writes
+    assert query == {'orcid': '0000-0002-1825-0097'} and upsert is True
+    assert update['$set']['password'].startswith('scrypt:')
+    # The record's own history is not rewritten.
+    assert 'created' not in update['$set'] and 'last_login' not in update['$set']
+
+
+def test_an_existing_password_still_needs_force(monkeypatch):
+    have = {'orcid': '0000-0002-1825-0097', 'password': 'scrypt:32768:8:1$salt$hash'}
+    with pytest.raises(SystemExit, match='already has a password'):
+        _add(monkeypatch, have)
+    assert len(_add(monkeypatch, have, force=True).writes) == 1
+
+
 # --- the avatar ------------------------------------------------------------
 #
 # avatar_html lives in dis_responder, which needs Flask and a good deal else,
@@ -211,5 +270,5 @@ def test_a_shared_orcid_is_refused_rather_than_guessed():
     assert 'find({"orcid": orcid}).limit(2)' in app, \
         'current_user must detect a shared iD, not find_one past it'
     assert 'dis_user_ambiguous' in app
-    assert 'More than one person on the Janelia roster' in app, \
+    assert 'DIS has the ORCiD you signed in with on record for' in app, \
         'the ambiguous case needs an explanation, not a redirect loop'
