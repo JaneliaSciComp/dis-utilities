@@ -14,3 +14,4 @@ version: v1.0.0
 date-released: '2026-12-23'
 repository-code: https://github.com/JaneliaSciComp/dis-utilities
 license: BSD-3-Clause
+doi: '10.5281/zenodo.18225718'

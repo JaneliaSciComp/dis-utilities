@@ -1,5 +1,6 @@
 # dis-utilities [![Picture](https://raw.github.com/janelia-flyem/janelia-flyem.github.com/master/images/HHMI_Janelia_Color_Alternate_180x40.png)](http://www.janelia.org)
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.18225718.svg)](https://doi.org/10.5281/zenodo.18225718)
 [![GitHub last commit](https://img.shields.io/github/last-commit/JaneliaSciComp/dis-utilities.svg)](https://github.com/JaneliaSciComp/dis-utilities)
 [![tests](https://github.com/JaneliaSciComp/dis-utilities/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/JaneliaSciComp/dis-utilities/actions/workflows/tests.yml)
 
